@@ -1,0 +1,18 @@
+<!doctype html><meta charset=utf-8><title>safari-mcp test page</title>
+<body style="font:20px sans-serif;padding:30px">
+<h1>MCP test</h1>
+<input id="name" placeholder="Your name">
+<button id="go">Greet</button>
+<div id="out">idle</div>
+<button id="copy" data-copy-value="re_secret_value_1234567890" aria-label="Copy token">Copy</button>
+<div role="button" tabindex="0" id="role-btn">Role button</div>
+<label id="lbl" for="email">Email address</label><div id="wrap"><input id="email" placeholder="you@example.com"></div>
+<input id="kbd" placeholder="native keys">
+<script>
+// React-like: only the native setter + input event updates state; plain .value= assignment is ignored.
+let state=''; const i=document.getElementById('name');
+i.addEventListener('input',()=>{state=i.value});
+document.getElementById('go').addEventListener('click',e=>{ if(e.isTrusted===false) document.getElementById('out').textContent='Hello '+state });
+document.getElementById('role-btn').addEventListener('pointerdown',()=>{document.title='pointer-seen'});
+setTimeout(()=>{const d=document.createElement('div');d.id='late';d.textContent='appeared late';document.body.appendChild(d)},1200);
+</script>
