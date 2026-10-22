@@ -8,11 +8,25 @@
 <div role="button" tabindex="0" id="role-btn">Role button</div>
 <label id="lbl" for="email">Email address</label><div id="wrap"><input id="email" placeholder="you@example.com"></div>
 <input id="kbd" placeholder="native keys">
+<input type="file" id="f" multiple style="display:none">
+<button id="pick">Pick file</button>
+<div id="drop" style="width:240px;height:50px;border:1px dashed #888">Drop here</div>
+<pre id="fout"></pre>
+<button id="ask">Ask me</button>
+<button id="del">Delete branch</button>
 <script>
 // React-like: only the native setter + input event updates state; plain .value= assignment is ignored.
 let state=''; const i=document.getElementById('name');
 i.addEventListener('input',()=>{state=i.value});
 document.getElementById('go').addEventListener('click',e=>{ if(e.isTrusted===false) document.getElementById('out').textContent='Hello '+state });
+document.getElementById('ask').addEventListener('click',()=>{window.__ask=confirm('Really?')});
+document.getElementById('del').addEventListener('click',()=>{window.__deleted=true});
 document.getElementById('role-btn').addEventListener('pointerdown',()=>{document.title='pointer-seen'});
 setTimeout(()=>{const d=document.createElement('div');d.id='late';d.textContent='appeared late';document.body.appendChild(d)},1200);
+// File inputs: report name, size, type and a byte checksum so a test can prove the bytes arrived intact.
+async function report(via,files){const out=[];for(const f of files){const u=new Uint8Array(await f.arrayBuffer());let s=0;for(const b of u)s=(s+b)%1000003;out.push(via+':'+f.name+':'+f.size+':'+f.type+':'+s)}document.getElementById('fout').textContent=out.join('\n')}
+document.getElementById('f').addEventListener('change',e=>report('input',e.target.files));
+// Like most sites: a detached input created on click, opened with input.click() (a real dialog without our patch).
+document.getElementById('pick').addEventListener('click',()=>{const i=document.createElement('input');i.type='file';i.multiple=true;i.addEventListener('change',()=>report('click',i.files));i.click()});
+const dz=document.getElementById('drop');dz.addEventListener('dragover',e=>e.preventDefault());dz.addEventListener('drop',e=>{e.preventDefault();report('drop',e.dataTransfer.files)});
 </script>

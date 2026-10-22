@@ -1,23 +1,61 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import assert from "node:assert/strict";
-import { readFileSync, rmSync, statSync } from "node:fs";
+import { readFileSync, rmSync, statSync, mkdtempSync, writeFileSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { execFileSync, execFile } from "node:child_process";
+import { homedir } from "node:os";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const client = new Client({ name: "smoke", version: "0" });
-await client.connect(new StdioClientTransport({ command: "node", args: [join(here, "../server.mjs")] }));
+await client.connect(new StdioClientTransport({ command: "node", args: [join(here, "../server.mjs")], env: { ...process.env } }));
 const call = async (name, args = {}) => {
   const r = await client.callTool({ name, arguments: args });
   const t = r.content.find((c) => c.type === "text")?.text ?? "";
   if (r.isError) throw new Error(`${name}: ${t}`);
   return { t, r };
 };
+// Background guarantee: the user's own Safari windows (everything except the agent window) and the frontmost app must be
+// identical before and after the whole run.
+const SNAP = `
+on run argv
+  set aid to item 1 of argv as integer
+  set tb to character id 9
+  tell application "System Events" to set fa to name of first application process whose frontmost is true
+  set out to "front=" & fa & linefeed
+  tell application "Safari"
+    repeat with w in windows
+      if (id of w) is not aid then
+        set out to out & "win " & (id of w) & " cur=" & (index of current tab of w) & linefeed
+        repeat with x in tabs of w
+          try
+            set out to out & "  " & (URL of x) & linefeed
+          end try
+        end repeat
+      end if
+    end repeat
+  end tell
+  return out
+end run`;
+const agentFile = join(homedir(), ".local/share/safari-mcp/agent-window");
+const snap = () => {
+  let id = "0"; try { id = readFileSync(agentFile, "utf8").trim() || "0"; } catch {}
+  return execFileSync("osascript", ["-", id], { input: SNAP }).toString();
+};
+const userBefore = snap();
+// Sample the frontmost app during the run: Safari must never take focus (unless it already had it).
+const fronts = new Set();
+const sampler = setInterval(() => execFile("osascript", ["-e", 'tell application "System Events" to name of first application process whose frontmost is true'],
+  (e, out) => { if (!e) fronts.add(out.trim()); }), 150);
+const agentTabCount = async () => (await client.callTool({ name: "safari_tabs", arguments: {} })).content[0].text.split("\n").filter((l) => l.startsWith("agent:")).length;
 const tools = (await client.listTools()).tools.map((t) => t.name);
 console.log("tools:", tools.join(", "));
-assert.ok(tools.length >= 11);
+assert.ok(tools.length >= 12 && tools.includes("safari_batch"));
 
+const agentTabsBefore = await agentTabCount();
 const url = "file://" + join(here, "page.html");
 const { t: ref } = await call("safari_open", { url });
 const tabRef = ref.split(" ")[0];
@@ -75,17 +113,122 @@ try {
   assert.equal((statSync(f).mode & 0o777).toString(8), "600");
   rmSync(f);
 
+  // File selection without the native dialog: bytes arrive intact via input, via a site-created input (click) and via drop.
+  const dir = mkdtempSync(join(tmpdir(), "smcp-up-"));
+  const blob = join(dir, "my blob.bin"), note = join(dir, "note.txt");
+  const bytes = randomBytes(1_500_000); // > one 300 KB chunk: exercises chunked transfer
+  writeFileSync(blob, bytes); writeFileSync(note, "hello upload");
+  const sum = (b) => { let s = 0; for (const x of b) s = (s + x) % 1000003; return s; };
+  const wantBlob = `my blob.bin:${bytes.length}:application/octet-stream:${sum(bytes)}`;
+  const wantNote = `note.txt:12:text/plain:${sum(Buffer.from("hello upload"))}`;
+  const fout = async () => JSON.parse((await call("safari_read", { selector: "#fout", tab: T })).t).text;
+  await call("safari_upload", { files: [blob], tab: T }); // hidden input, default selector
+  await call("safari_wait", { text: "input:", timeoutSeconds: 15, tab: T });
+  assert.equal(await fout(), `input:${wantBlob}`);
+  await call("safari_upload", { files: [blob, note], mode: "click", text: "Pick file", tab: T });
+  await call("safari_wait", { text: "click:", timeoutSeconds: 15, tab: T });
+  assert.equal(await fout(), `click:${wantBlob}\nclick:${wantNote}`);
+  await call("safari_upload", { files: [note], mode: "drop", selector: "#drop", tab: T });
+  await call("safari_wait", { text: "drop:", timeoutSeconds: 15, tab: T });
+  assert.equal(await fout(), `drop:${wantNote}`);
+  // the click patch is removed afterwards, and nothing is left parked in the page
+  assert.equal((await call("safari_js", { code: "typeof window.__smcpPick+'/'+Object.keys(window.__smcpUp||{}).length", tab: T })).t, "undefined/0");
+  // secrets are refused, also through a symlink; and the refusal names the reason
+  await assert.rejects(call("safari_upload", { files: [join(homedir(), ".ssh/id_rsa")], tab: T }), /not uploadable/);
+  const link = join(dir, "innocent.txt");
+  symlinkSync(join(homedir(), ".claude/CLAUDE.md"), link);
+  await assert.rejects(call("safari_upload", { files: [link], tab: T }), /not uploadable/);
+  rmSync(dir, { recursive: true, force: true });
+
   // real keystroke (System Events): typed text arrives as a trusted event
   if (process.env.SMOKE_NATIVE_KEYS === "1") {
     await call("safari_native_key", { key: "q", selector: "#kbd", tab: T });
     assert.equal((await call("safari_js", { code: "document.getElementById('kbd').value", tab: T })).t, "q");
   }
 
+  // native JS dialogs: drawn by Safari, so only safari_dialog can answer them; each is opened with a timer so safari_js returns first
+  const openDialog = (js) => call("safari_js", { code: `(setTimeout(()=>{${js}},150),'scheduled')`, tab: T });
+  assert.match((await call("safari_dialog", { tab: T })).t, /No dialog is open/);
+  await openDialog("window.__d=confirm('Discard your unsaved changes?')");
+  await new Promise((r) => setTimeout(r, 800));
+  const shown = (await call("safari_dialog", { tab: T })).t;
+  assert.match(shown, /Discard your unsaved changes\?/); assert.match(shown, /Cancel,OK/);
+  await call("safari_dialog", { action: "accept", tab: T });
+  assert.equal((await call("safari_js", { code: "String(window.__d)", tab: T })).t, "true", "accept must make confirm() return true");
+  await openDialog("window.__d=confirm('Discard again?')");
+  await new Promise((r) => setTimeout(r, 800));
+  await call("safari_dialog", { action: "dismiss", tab: T });
+  assert.equal((await call("safari_js", { code: "String(window.__d)", tab: T })).t, "false", "dismiss must make confirm() return false");
+  await openDialog("window.__d='before';alert('Saved');window.__d='after alert'");
+  await new Promise((r) => setTimeout(r, 800));
+  await call("safari_dialog", { action: "dismiss", tab: T }); // an alert only has OK
+  assert.equal((await call("safari_js", { code: "String(window.__d)", tab: T })).t, "after alert");
+  await openDialog("window.__d=prompt('Name?','x')");
+  await new Promise((r) => setTimeout(r, 800));
+  await call("safari_dialog", { action: "accept", text: "Quang", tab: T });
+  assert.equal((await call("safari_js", { code: "String(window.__d)", tab: T })).t, "Quang", "prompt text must reach the page");
+  console.log("dialog checks ok");
+
+  // batch: exact steps in one call, a confirm answered inside the batch, and a failing step stops the rest
+  const batch = async (steps) => (await call("safari_batch", { steps, tab: T })).t;
+  const b1 = await batch([
+    { tool: "type", value: "Batch", selector: "#name" },
+    { tool: "click", selector: "#go" },
+    { tool: "js", code: "document.getElementById('out').textContent" },
+  ]);
+  assert.match(b1, /3\. js: .*Hello Batch/); assert.match(b1, /all 3 step\(s\) ran/); assert.match(b1, /page: file:.*page\.html/);
+  const b2 = await batch([
+    { tool: "click", selector: "#ask", answerDialog: "dismiss" },
+    { tool: "js", code: "String(window.__ask)" },
+  ]);
+  assert.match(b2, /1\. click: clicked .*pressed "Cancel".*Really\?/); assert.match(b2, /2\. js: false/);
+  const b3 = await batch([{ tool: "click", selector: "#nope" }, { tool: "js", code: "1" }]);
+  assert.match(b3, /1\. click FAILED/); assert.doesNotMatch(b3, /2\. js/); assert.match(b3, /stopped at step 1 of 2/);
+  const b4 = await call("safari_batch", { steps: [{ tool: "screenshot", savePath: "/tmp/safari-mcp-smoke-batch.png" }], tab: T });
+  assert.ok(b4.r.content.some((c) => c.type === "image"), "batch screenshot step must return the image");
+  // open then a step with no tab must run on the page just opened, and the footer must name that page.
+  // (The about:blank race in safari_open is not reproducible on a local file or a fast site; pageLoaded is unit-tested. Run with SAFARI_MCP_DEBUG=1 to log each poll.)
+  const b5 = (await call("safari_batch", { steps: [{ tool: "open", url }, { tool: "js", code: "document.title" }] })).t;
+  assert.match(b5, /2\. js: safari-mcp test page/); assert.match(b5, /page: file:.*page\.html \| safari-mcp test page/);
+  const opened = /1\. open: (agent:\d+)/.exec(b5)?.[1]; assert.ok(opened, "open step must report its tab");
+  await call("safari_close_tab", { tab: opened });
+  // the footer follows the tab the last step used, not the batch default (here the default tab is T, the step targets the freshly opened one)
+  const b6 = (await call("safari_batch", { steps: [{ tool: "open", url }], tab: T })).t;
+  const t6 = /1\. open: (agent:\d+)/.exec(b6)?.[1];
+  const b7 = (await call("safari_batch", { steps: [{ tool: "js", code: "document.title='footer-probe';return 1", statements: true, tab: t6 }] , tab: T})).t;
+  assert.match(b7, /page: file:.*page\.html \| footer-probe/, "footer must read the tab the step used");
+  await call("safari_close_tab", { tab: t6 });
+  console.log("batch checks ok");
+  // goal: the model-driven step. Needs TYPESAFE_API_KEY; said out loud when skipped.
+  if (process.env.TYPESAFE_API_KEY) {
+    await call("safari_js", { code: "document.getElementById('out').textContent='idle';document.getElementById('name').value='';return true", statements: true, tab: T });
+    const g = await batch([{ tool: "goal", goal: "Say hello to Quang with the form: the page must show \"Hello Quang\"", text: "Quang", max_steps: 4 }]);
+    console.log(g);
+    assert.match(g, /1\. goal done/);
+    assert.match((await call("safari_js", { code: "document.getElementById('out').textContent", tab: T })).t, /Hello Quang/);
+    console.log("goal check ok");
+    // the label guard: the goal does not name "delete", so the model's pick of "Delete branch" must be refused, not clicked
+    const gr = await batch([{ tool: "goal", goal: "get rid of the stale branch", max_steps: 3 }]);
+    console.log(gr);
+    assert.match(gr, /1\. goal STOPPED: .*does not name "delete"/);
+    assert.equal((await call("safari_js", { code: "String(window.__deleted)", tab: T })).t, "undefined", "a refused control must not be clicked");
+  } else console.log("goal check SKIPPED: TYPESAFE_API_KEY is not set");
+
   // tabs + screenshot
   assert.match((await call("safari_tabs")).t, /test\/page\.html/);
   const shot = await call("safari_screenshot", { tab: T, savePath: "/tmp/safari-mcp-smoke.png" });
   assert.ok(shot.r.content.some((c) => c.type === "image" && c.data.length > 5000), "no image returned");
   console.log("screenshot:", shot.t);
+  // Refs from safari_open must stay valid (new tabs append), so the same_tab/close dance above leaves no stray tab behind.
+  assert.equal(await agentTabCount(), agentTabsBefore + 1, "stray tabs left in the agent window (T is still open until cleanup)");
+  // The agent window now exists; compare the user's windows ignoring it (its id was unknown before the first call).
+  const userAfter = snap();
+  const frontBefore = userBefore.split("\n")[0];
+  assert.equal(userAfter.split("\n").slice(1).join("\n").trim(), userBefore.split("\n").slice(1).join("\n").trim(), "user's Safari windows/tabs changed");
+  clearInterval(sampler);
+  const startedInSafari = frontBefore === "front=Safari";
+  if (!startedInSafari) assert.ok(!fronts.has("Safari"), `Safari took focus during the run (frontmost seen: ${[...fronts].join(", ")})`);
+  console.log(`background check ok: frontmost seen [${[...fronts].join(", ")}]${startedInSafari ? " (Safari was frontmost at start: focus part UNINFORMATIVE)" : ""}`);
   console.log("ALL SMOKE CHECKS PASSED");
 } finally {
   await call("safari_close_tab", { tab: T }).catch((e) => console.error("cleanup:", e.message));
