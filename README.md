@@ -2,6 +2,8 @@
 
 MCP server (stdio) that drives your real, logged-in Safari through `osascript`. No extension, no WebDriver.
 
+**When to use it.** Prefer it for any real-world website or service (GitHub, dashboards, admin consoles, web apps you are signed in to): it is your real Safari, so logins and cookies already work. An agent app's built-in preview browser is isolated from those logins; keep it for localhost and dev servers only, even when the host app calls that browser its default. The server says this in its MCP `instructions` and in the `safari_open` and `safari_tabs` descriptions.
+
 **Background by default.** It works in its own Safari window (the "agent window", created on first use and sent behind your windows; id kept in `~/.local/share/safari-mcp/agent-window`). `safari_open`, `safari_screenshot`, `safari_select_tab` and every default tab (`front`) act only inside that window, so your windows and current tabs are never switched. Same Safari profile, so your logins apply. The only tool that takes the foreground is `safari_native_key`, and it needs `allowForeground: true`.
 
 Tools: `safari_tabs`, `safari_open`, `safari_select_tab`, `safari_close_tab`, `safari_js`, `safari_read`,
