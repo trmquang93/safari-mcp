@@ -136,3 +136,34 @@ test("GOAL_SNAPSHOT_JS reports about:blank as itself, not 'nullblank' (opaque or
   assert.equal(run({ origin: "null", protocol: "about:", pathname: "blank" }).url, "about:blank");
   assert.equal(run({ origin: "https://a.test", protocol: "https:", pathname: "/p" }).url, "https://a.test/p");
 });
+
+import { isBrowserShortcut, isGoogleEditorUrl, EDITOR_JS } from "../lib.mjs";
+
+test("isBrowserShortcut: Cmd+Home/Up/Left/L/T/W would hit Safari's own chrome (Cmd+Home navigated Safari away from the Doc), so a real keystroke must refuse them", () => {
+  for (const k of ["Home", "Up", "Left", "End", "L", "t", "w", "[", "1"]) assert.equal(isBrowserShortcut(k, ["command"]), true, k);
+  assert.equal(isBrowserShortcut("a", ["command", "control"]), true);
+});
+
+test("isBrowserShortcut: plain keys and non-command combos are not browser shortcuts", () => {
+  assert.equal(isBrowserShortcut("Home", []), false);
+  assert.equal(isBrowserShortcut("Down", ["shift"]), false);
+  assert.equal(isBrowserShortcut("a", ["command"]), false);
+});
+
+test("isGoogleEditorUrl: real keystrokes are refused only in Docs/Sheets/Slides editors", () => {
+  assert.equal(isGoogleEditorUrl("https://docs.google.com/document/d/abc/edit?tab=t.0"), true);
+  assert.equal(isGoogleEditorUrl("https://docs.google.com/spreadsheets/d/abc/edit"), true);
+  assert.equal(isGoogleEditorUrl("https://docs.google.com/forms/d/abc"), false);
+  assert.equal(isGoogleEditorUrl("https://example.com/document/x"), false);
+});
+
+test("HELPERS: editing layer is part of the injected helpers and parses; tap sends real coordinates (a click at 0,0 put Docs' caret on the wrong line)", () => {
+  assert.doesNotThrow(() => new Function(HELPERS));
+  for (const fn of ["select", "placeCaret", "insertText", "keyDefault", "docsPlace", "docsEdit", "docsLines", "keyDocs", "target"]) assert.match(EDITOR_JS, new RegExp(`H\\.${fn}=`), fn);
+  assert.match(HELPERS, /clientX:x,clientY:y/);
+});
+
+test("HELPERS: Docs edits verify where the caret landed and refuse to edit the wrong line", () => {
+  assert.match(EDITOR_JS, /caret landed on line/);
+  assert.match(EDITOR_JS, /nothing was edited/);
+});

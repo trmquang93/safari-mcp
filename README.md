@@ -4,10 +4,19 @@ MCP server (stdio) that drives your real, logged-in Safari through `osascript`. 
 
 **When to use it.** Prefer it for any real-world website or service (GitHub, dashboards, admin consoles, web apps you are signed in to): it is your real Safari, so logins and cookies already work. An agent app's built-in preview browser is isolated from those logins; keep it for localhost and dev servers only, even when the host app calls that browser its default. The server says this in its MCP `instructions` and in the `safari_open` and `safari_tabs` descriptions.
 
-**Background by default.** It works in its own Safari window (the "agent window", created on first use and sent behind your windows; id kept in `~/.local/share/safari-mcp/agent-window`). `safari_open`, `safari_screenshot`, `safari_select_tab` and every default tab (`front`) act only inside that window, so your windows and current tabs are never switched. Same Safari profile, so your logins apply. The only tool that takes the foreground is `safari_native_key`, and it needs `allowForeground: true`.
+**Background by default.** It works in its own Safari window (the "agent window", created on first use and sent behind your windows; id kept in `~/.local/share/safari-mcp/agent-window`). `safari_open`, `safari_screenshot`, `safari_select_tab` and every default tab (`front`) act only inside that window, so your windows and current tabs are never switched. Same Safari profile, so your logins apply. The only tool that can take the foreground is `safari_native_key`, now a last resort (see *Editing without the keyboard* below).
 
 Tools: `safari_tabs`, `safari_open`, `safari_select_tab`, `safari_close_tab`, `safari_js`, `safari_read`,
-`safari_elements`, `safari_click`, `safari_type`, `safari_upload`, `safari_press`, `safari_native_key`, `safari_dialog`, `safari_wait`, `safari_extract_to_file`, `safari_screenshot`, `safari_batch`.
+`safari_elements`, `safari_click`, `safari_set_caret`, `safari_select_text`, `safari_edit_text`, `safari_type`, `safari_upload`, `safari_press`, `safari_native_key`, `safari_dialog`, `safari_wait`, `safari_extract_to_file`, `safari_screenshot`, `safari_batch`.
+
+## Editing without the keyboard (what changed)
+Real keystrokes (`safari_native_key`) raise Safari and use the user's keyboard, and on Google Docs they landed on the wrong line (the caret a synthetic click saw was not the real caret; Cmd+Home even reached Safari's own shortcuts). Everything now has a background route that runs inside the page:
+- `safari_click` sends events with the element's real coordinates and puts the **real caret/selection** where the click landed in contenteditable, input and textarea (`caret: start|end|none` to override; `x`/`y` for a point). On Google Docs `line: n` clicks the nth visible text line and **verifies Docs' own caret** landed on that line (it refuses otherwise).
+- New `safari_set_caret`, `safari_select_text`, `safari_edit_text`: place the caret / select (`find` substring, or the whole element) / replace or insert text through the editing pipeline (`execCommand`, or Docs' hidden input iframe). No focus change, no System Events. `useSelection: true` replaces what a previous click/select left. On Docs the target is `line: n` or the text of a heading (found through the document outline); text is canvas, so lines are located from pixels and the result reports the line the caret ended on and the outline.
+- `safari_press` is page-scoped (accepts `modifiers`): it can never reach Safari's chrome. In plain DOM editors it performs the key's default action (arrows, Home/End, Cmd+Up/Down, Shift-extend, Backspace, Enter, typing); on Docs it goes to Docs' input target (Cmd+Home/End are mapped to Docs' Cmd+Up/Down).
+- `safari_native_key` keeps its schema but is guarded: needs `allowForeground: true` every call; refused within 3 s of the user's last keyboard/mouse activity; refused on Google Docs/Sheets/Slides; command/control combos need `allowShortcut: true` and Safari browser shortcuts (Cmd+Home/Up/Left/L/T/W...) are always refused; it checks Safari is frontmost and the page has focus before typing, and restores the previous app, the user's window/tab and the agent window's position afterwards.
+- `safari_click` default coordinates changed from 0,0 to the element centre; `safari_type` on a contenteditable now replaces only that element's content (it used to select the whole editor). `safari_batch` accepts `set_caret`, `select_text` and `edit_text` steps.
+- Docs limits: one visual line per `line`; `find` is unavailable (page text is not readable); clicking an outline heading adds `#heading=…` to the URL (same document).
 
 ## One-time Safari setup
 Safari > Settings > Advanced > "Show features for web developers", then Develop > Developer Settings >
@@ -23,7 +32,7 @@ claude mcp add --scope user safari -- node ~/Projects/safari-mcp/server.mjs
 macOS only (uses `osascript`). Node 18+.
 
 ## Test
-`npm test` (pure helpers) and `npm run smoke` (spawns the server, drives a real Safari tab on `test/page.html` in the agent window, closes it, and checks that your own windows and tabs are unchanged and Safari never became the frontmost app).
+`npm test` (pure helpers), `npm run smoke:editor` (local contenteditable page: click a heading, replace it, Cmd+Home stays in the page, real keys refused, frontmost app unchanged) and `npm run smoke` (spawns the server, drives a real Safari tab on `test/page.html` in the agent window, closes it, and checks that your own windows and tabs are unchanged and Safari never became the frontmost app).
 
 ## Limits
 - Main frame only: no iframes, no shadow DOM. Synthetic events only (`isTrusted=false`); a few sites ignore them.
@@ -41,8 +50,8 @@ macOS only (uses `osascript`). Node 18+.
 - `safari_open` default (`new_tab`) does not change what screenshots show; use `foreground: true` to look at it.
 
 **Clicks and typing**
-- A click can "succeed" and still do nothing: some SPA controls (custom selects, menus, expansion panels) ignore events with `isTrusted=false`. Confirm with `safari_read` / `safari_screenshot` / `safari_elements`. If a dropdown does not open, focus it and use `safari_native_key` (`selector` + `Down`, `Return`).
-- `safari_native_key` (needs `allowForeground: true`) raises Safari and uses the real keyboard for a moment, then restores the previous app and Safari window (do not run it while you are typing). Error `(1002) not allowed to send keystrokes` means Accessibility is not granted to the calling app.
+- A click can "succeed" and still do nothing: some SPA controls (custom selects, menus, expansion panels) ignore events with `isTrusted=false`. Confirm with `safari_read` / `safari_screenshot` / `safari_elements`. If a dropdown does not open, focus it and try `safari_press` (`Down`, `Enter`); `safari_native_key` is the last resort.
+- `safari_native_key` (needs `allowForeground: true`) raises Safari and uses the real keyboard for a moment, then restores the previous app and Safari window; it refuses while you are typing. Error `(1002) not allowed to send keystrokes` means Accessibility is not granted to the calling app.
 - `safari_type` with `text:` resolves a label or wrapper to its input. If that fails, pass `selector:` (list inputs with `safari_elements selector:"input"`). Generated ids are only stable within one page view, so look them up each time.
 - `safari_click text:"Save" exact:true`: without `exact`, "Save" also matches "Save as draft" and similar. Several dialogs can stack, so list candidates with `safari_elements` first.
 - Overlays (select options, dialogs) render in separate containers: query them after opening, e.g. `safari_elements selector:"[role=option]"`.

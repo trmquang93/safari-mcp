@@ -15,6 +15,150 @@ export function parseTab(spec) {
 /** A freshly made tab reports readyState "complete" on its initial about:blank before navigation starts: that is not the page we asked for. */
 export const pageLoaded = (state, href, wantedUrl) => state === "complete" && (href !== "about:blank" || String(wantedUrl).startsWith("about:"));
 
+/**
+ * Page-side editing layer (appended to H). Everything here runs inside the page: Selection/Range/execCommand and synthetic events,
+ * so no real keyboard, no foreground and no Safari chrome are involved.
+ * Plain DOM (contenteditable, input, textarea): the real selection is set, so later typing lands where the click was.
+ * Google Docs: text is not in the DOM (canvas), and the caret lives in Docs' own model; it is moved with mouse events that carry
+ * real coordinates, and text goes through Docs' hidden input iframe (.docs-texteventtarget-iframe).
+ */
+export const EDITOR_JS = String.raw`
+H.isDocs=function(){return location.hostname==='docs.google.com'&&!!document.querySelector('.docs-texteventtarget-iframe')};
+H.sink=function(){var f=document.querySelector('.docs-texteventtarget-iframe');var d=f&&f.contentDocument;return d?(d.querySelector('[contenteditable]')||d.body):null};
+H.host=function(e){var h=null;for(;e&&e.nodeType===1;e=e.parentElement){if(e.isContentEditable)h=e;else if(h)break}return h};
+H.textRange=function(root,needle,nth){
+ var w=document.createTreeWalker(root,NodeFilter.SHOW_TEXT),nodes=[],full='',n;
+ while((n=w.nextNode())){nodes.push({n:n,s:full.length});full+=n.nodeValue}
+ var idx=-1,from=0;for(var k=0;k<(nth||1);k++){idx=full.indexOf(needle,from);if(idx<0)return null;from=idx+1}
+ function pos(off,end){for(var i=0;i<nodes.length;i++){var a=nodes[i],l=a.n.nodeValue.length;if(end?off<=a.s+l:off<a.s+l)return [a.n,off-a.s]}return null}
+ var a=pos(idx,false),b=pos(idx+needle.length,true);if(!a||!b)return null;
+ var r=document.createRange();r.setStart(a[0],a[1]);r.setEnd(b[0],b[1]);return r};
+H.setSel=function(range){
+ var c=range.startContainer,host=H.host(c.nodeType===1?c:c.parentElement);
+ if(host&&host.focus)host.focus({preventScroll:true});
+ var s=getSelection();s.removeAllRanges();s.addRange(range);return s};
+/** Range for a position inside element e: all | start | end | point (x,y; default center) | match (find text). Null when impossible. */
+H.rangeIn=function(e,where,o){
+ o=o||{};var r=document.createRange();
+ if(where==='match'){return H.textRange(e,o.find,o.nth)}
+ if(where==='all'){r.selectNodeContents(e);return r}
+ if(where==='start'||where==='end'){r.selectNodeContents(e);r.collapse(where==='start');return r}
+ var b=e.getBoundingClientRect(),x=o.x!==undefined?o.x:b.left+b.width/2,y=o.y!==undefined?o.y:b.top+b.height/2;
+ var p=document.caretRangeFromPoint&&document.caretRangeFromPoint(x,y);
+ if(p&&e.contains(p.startContainer))return p;
+ r.selectNodeContents(e);r.collapse(false);return r};
+H.isField=function(e){return /^(INPUT|TEXTAREA)$/.test(e.tagName)};
+/** Select/caret inside e without moving focus anywhere outside the page. Returns a short description of the resulting selection. */
+H.select=function(e,where,o){
+ o=o||{};
+ if(H.isField(e)){e.focus({preventScroll:true});var v=e.value||'',a=0,z=v.length;
+  if(where==='start')z=0;else if(where==='match'){a=v.indexOf(o.find);if(a<0)throw new Error('text not found in field');z=a+o.find.length}
+  else if(where==='all'){a=0}else{a=z=(o.x!==undefined?z:z)}
+  if(where==='end')a=z;
+  e.setSelectionRange(a,z);return {kind:'field',selected:v.slice(a,z),caret:a}}
+ if(e===document.body&&H.isDocs())return H.docsSelect(e,where,o);
+ var rg=H.rangeIn(e,where,o);if(!rg)throw new Error(where==='match'?'text "'+o.find+'" not found in '+H.desc(e):'cannot place a caret in '+H.desc(e));
+ var s=H.setSel(rg);return {kind:'dom',selected:s.toString(),collapsed:s.isCollapsed,caretIn:H.desc(s.anchorNode&&(s.anchorNode.nodeType===1?s.anchorNode:s.anchorNode.parentElement))}};
+/** Click-time caret: after the synthetic click, make the real caret sit where the click was (a synthetic click never moves it). */
+H.placeCaret=function(e,x,y,mode){
+ try{
+  if(e===document.body)return;
+  if(H.isField(e)){if(mode==='start')e.setSelectionRange(0,0);else if(mode==='end'||mode===undefined||mode==='auto')e.setSelectionRange(e.value.length,e.value.length);return}
+  if(!e.isContentEditable&&!H.host(e))return;
+  H.select(e,mode==='start'?'start':mode==='end'?'end':'point',{x:x,y:y})}catch(err){}};
+/** Replace the contents of element e (the whole editor when e is the host) with text v, through the editing pipeline (undo, input events). */
+H.replaceIn=function(e,v){
+ H.select(e,'all');return H.insertText(v)};
+H.insertText=function(v){
+ var ok=v===''?document.execCommand('delete',false,null):document.execCommand('insertText',false,v);
+ if(!ok){var t=document.activeElement;if(t&&H.isField(t)){var p=t.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+   var a=t.selectionStart,z=t.selectionEnd;Object.getOwnPropertyDescriptor(p,'value').set.call(t,t.value.slice(0,a)+v+t.value.slice(z));t.setSelectionRange(a+v.length,a+v.length);t.dispatchEvent(new Event('input',{bubbles:true}));ok=true}}
+ return ok};
+
+/* ---- Google Docs (canvas): the text is not in the DOM, so lines are found from the canvas pixels and the caret is read back from Docs' own caret element ---- */
+H.sleep=function(ms){return new Promise(function(r){setTimeout(r,ms)})};
+H.DOCS_KEYS={Backspace:8,Tab:9,Enter:13,Escape:27,Delete:46,End:35,Home:36,ArrowLeft:37,ArrowUp:38,ArrowRight:39,ArrowDown:40,PageUp:33,PageDown:34,' ':32};
+H.keyDocs=function(sk,k,m){
+ m=m||{};var w=sk.ownerDocument.defaultView;
+ if(k.length===1&&!m.meta&&!m.ctrl&&!m.alt){sk.focus();sk.ownerDocument.execCommand('insertText',false,k);return}
+ if(m.meta&&k==='Home')k='ArrowUp';else if(m.meta&&k==='End')k='ArrowDown'; // Docs on Mac: Cmd+Up/Down = document start/end
+ var code=H.DOCS_KEYS[k]||(k.length===1?k.toUpperCase().charCodeAt(0):0);
+ ['keydown','keyup'].forEach(function(n){var ev=new w.KeyboardEvent(n,{key:k,code:k,keyCode:code,which:code,bubbles:true,cancelable:true,metaKey:!!m.meta,altKey:!!m.alt,shiftKey:!!m.shift,ctrlKey:!!m.ctrl});
+  if(ev.keyCode!==code){Object.defineProperty(ev,'keyCode',{get:function(){return code}});Object.defineProperty(ev,'which',{get:function(){return code}})}
+  sk.dispatchEvent(ev)})};
+/** Visible text lines of the page canvas, top to bottom, in viewport CSS px: [{top,bottom,mid,left,right}]. Empty lines have no ink and are not listed. */
+H.docsLines=function(){
+ var out=[];[].forEach.call(document.querySelectorAll('canvas.kix-canvas-tile-content'),function(c){
+  var r=c.getBoundingClientRect();if(!c.width||r.bottom<0||r.top>innerHeight)return;
+  var sc=c.width/r.width,W=c.width,Hh=c.height,d=c.getContext('2d').getImageData(0,0,W,Hh).data,cur=null;
+  for(var y=0;y<=Hh;y++){var a=-1,b=-1;
+   if(y<Hh)for(var x=0;x<W;x++){var i=(y*W+x)*4;if(d[i+3]>0&&(d[i]<200||d[i+1]<200||d[i+2]<200)){if(a<0)a=x;b=x}}
+   if(a>=0){if(!cur)cur={y0:y,y1:y,x0:a,x1:b};else{cur.y1=y;cur.x0=Math.min(cur.x0,a);cur.x1=Math.max(cur.x1,b)}}
+   else if(cur){var L={top:r.top+cur.y0/sc,bottom:r.top+(cur.y1+1)/sc,left:r.left+cur.x0/sc,right:r.left+(cur.x1+1)/sc};L.mid=(L.top+L.bottom)/2;
+    if(L.bottom>0&&L.top<innerHeight)out.push(L);cur=null}}});
+ return out.sort(function(p,q){return p.top-q.top})};
+H.docsCaret=function(){var c=document.querySelector('.kix-cursor-caret');if(!c)return null;var r=c.getBoundingClientRect();return r.height?{x:r.left,y:r.top,h:r.height,mid:r.top+r.height/2}:null};
+H.docsLineAt=function(y){var L=H.docsLines();for(var i=0;i<L.length;i++)if(y>=L[i].top-3&&y<=L[i].bottom+3)return i+1;return 0};
+H.docsOutline=function(){return [].map.call(document.querySelectorAll('.navigation-item-content'),function(e){return e.textContent.trim()}).filter(Boolean)};
+H.mouseAt=function(x,y){var el=document.elementFromPoint(x,y);if(!el)throw new Error('nothing at '+Math.round(x)+','+Math.round(y));
+ ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(n){var C=n.indexOf('pointer')===0?PointerEvent:MouseEvent;
+  el.dispatchEvent(new C(n,{bubbles:true,cancelable:true,pointerType:'mouse',isPrimary:true,button:0,buttons:n.slice(-4)==='down'?1:0,detail:1,view:window,clientX:x,clientY:y,screenX:x,screenY:y}))});return el};
+/** Put Docs' caret on text line o.line (nth visible non-empty line) or on the heading named o.heading (via the outline), then check where it really is. */
+H.docsPlace=async function(o){
+ var L=null;
+ if(o.line){L=H.docsLines()[o.line-1];if(!L)throw new Error('Google Docs: no visible text line '+o.line+' ('+H.docsLines().length+' visible)');H.mouseAt((L.left+L.right)/2,L.mid)}
+ else if(o.heading){var items=[].filter.call(document.querySelectorAll('.navigation-item-content'),function(e){return e.textContent.indexOf(o.heading)>-1});
+  var it=items[(o.nth||1)-1];if(!it)throw new Error('Google Docs: no heading containing "'+o.heading+'" in the outline (headings: '+H.docsOutline().join(' | ')+')');
+  var b=it.getBoundingClientRect();H.mouseAt(b.left+b.width/2,b.top+b.height/2)}
+ else throw new Error('Google Docs: give line:<n> or the text of a heading (the page text is canvas, so it cannot be searched)');
+ await H.sleep(o.heading?700:300);
+ var c=H.docsCaret();if(!c)throw new Error('Google Docs: no caret after the click');
+ var at=H.docsLineAt(c.mid);
+ if(o.line&&at!==o.line)throw new Error('Google Docs: caret landed on line '+at+', not '+o.line+'; nothing was edited');
+ return {line:at,caretY:Math.round(c.mid)}};
+H.docsSelect=async function(e,where,o){
+ if(where==='match')throw new Error('Google Docs: find is not supported (text is canvas); target a line or heading, or select it all');
+ var sk=H.sink();if(!sk)throw new Error('Google Docs editor is not ready');sk.focus();
+ var p=await H.docsPlace(o);
+ if(where==='start'){H.keyDocs(sk,'Home');await H.sleep(150)}
+ else if(where==='end'){H.keyDocs(sk,'End');await H.sleep(150)}
+ else if(where==='all'){H.keyDocs(sk,'Home');await H.sleep(150);H.keyDocs(sk,'End',{shift:true});await H.sleep(200)}
+ return {kind:'docs',line:p.line,where:where}};
+H.docsEdit=async function(e,value,where,o){
+ var sk=H.sink();if(!sk)throw new Error('Google Docs editor is not ready');
+ var r={};if(where)r=await H.docsSelect(e,where,o);
+ sk.focus();
+ if(value==='')H.keyDocs(sk,'Backspace');else sk.ownerDocument.execCommand('insertText',false,value);
+ await H.sleep(300);
+ var c=H.docsCaret();
+ if(!c&&value!==''){H.keyDocs(sk,'ArrowRight');await H.sleep(250);c=H.docsCaret()} // Docs leaves replacement text selected (no caret drawn); collapse to its end
+
+ return {target:'Google Docs',line:r.line||null,inserted:value,caretLine:c?H.docsLineAt(c.mid):null,outline:H.docsOutline()}};
+/** Resolve the target of an editing call: Docs (a line number or heading text, no DOM match) or a DOM element. */
+H.target=function(sel,tx,nth,line){
+ if(H.isDocs()&&!sel){if(tx&&!line)return {e:document.body,docs:{heading:tx,nth:nth}};return {e:document.body,docs:{line:line||0}}}
+ var e=H.find({selector:sel,text:tx,nth:nth,anyVisibility:true});if(e)return {e:e};
+ throw new Error('No matching element')};
+/** Default actions for navigation/edit keys on plain DOM editors (synthetic key events do not perform them). */
+H.keyDefault=function(k,m){
+ m=m||{};var s=getSelection(),alter=m.shift?'extend':'move';
+ var mod=function(dir,gran){s.modify(alter,dir,gran);return true};
+ switch(k){
+  case 'ArrowLeft':return mod('backward',m.meta?'lineboundary':m.alt?'word':'character');
+  case 'ArrowRight':return mod('forward',m.meta?'lineboundary':m.alt?'word':'character');
+  case 'ArrowUp':return mod('backward',m.meta?'documentboundary':'line');
+  case 'ArrowDown':return mod('forward',m.meta?'documentboundary':'line');
+  case 'Home':return mod('backward',m.meta?'documentboundary':'lineboundary');
+  case 'End':return mod('forward',m.meta?'documentboundary':'lineboundary');
+  case 'Backspace':return document.execCommand('delete',false,null);
+  case 'Delete':return document.execCommand('forwardDelete',false,null);
+  case 'Enter':return document.execCommand('insertParagraph',false,null);
+  case 'a':if(m.meta||m.ctrl){document.execCommand('selectAll',false,null);return true}break;
+ }
+ if(k.length===1&&!m.meta&&!m.ctrl)return H.insertText(k);
+ return false};
+`;
+
 /** Page-side helper library, injected into every script. Kept as one string. */
 export const HELPERS = `
 var H={
@@ -28,11 +172,14 @@ var H={
   return list},
  find:function(o){return H.all(o)[(o.nth||1)-1]||null},
  desc:function(e){return e?(e.tagName.toLowerCase()+(e.id?'#'+e.id:'')+' "'+H.label(e)+'"'):null},
- tap:function(e){e.scrollIntoView({block:'center',inline:'center'});e.focus&&e.focus();
+ tap:function(e,o){o=o||{};if(o.x===undefined)e.scrollIntoView({block:'center',inline:'center'});e.focus&&e.focus({preventScroll:true});
+  var r=e.getBoundingClientRect(),x=o.x!==undefined?o.x:r.left+r.width/2,y=o.y!==undefined?o.y:r.top+r.height/2;
+  var tgt=o.x!==undefined?(document.elementFromPoint(x,y)||e):e;
   ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(n){var C=n.indexOf('pointer')===0?PointerEvent:MouseEvent;
-   e.dispatchEvent(new C(n,{bubbles:true,cancelable:true,pointerType:'mouse',isPrimary:true,button:0,view:window}))})},
+   tgt.dispatchEvent(new C(n,{bubbles:true,cancelable:true,pointerType:'mouse',isPrimary:true,button:0,buttons:n==='pointerdown'||n==='mousedown'?1:0,detail:1,view:window,clientX:x,clientY:y,screenX:x,screenY:y}))});
+  if(o.caret!=='none'&&H.placeCaret)H.placeCaret(e,x,y,o.caret)},
  setValue:function(e,v){e.focus&&e.focus();
-  if(e.isContentEditable){document.execCommand('selectAll',false,null);document.execCommand('insertText',false,v);return}
+  if(e.isContentEditable){H.replaceIn(e,v);return}
   var proto=e.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:e.tagName==='SELECT'?HTMLSelectElement.prototype:HTMLInputElement.prototype;
   Object.getOwnPropertyDescriptor(proto,'value').set.call(e,v);
   e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}))},
@@ -43,8 +190,9 @@ var H={
   var inner=e.querySelector&&e.querySelector('input:not([type=hidden]),textarea,select,[contenteditable=true]');if(inner)return inner;
   var up=e.closest&&e.closest('label');if(up&&up.control)return up.control;
   throw new Error('"'+H.desc(e)+'" is not a text field and contains none; use selector: with the input id or name (safari_elements lists inputs)')},
- key:function(e,k){['keydown','keypress','keyup'].forEach(function(n){e.dispatchEvent(new KeyboardEvent(n,{key:k,code:k,bubbles:true,cancelable:true}))})}
-};`;
+ key:function(e,k,m){m=m||{};['keydown','keypress','keyup'].forEach(function(n){e.dispatchEvent(new KeyboardEvent(n,{key:k,code:k,bubbles:true,cancelable:true,metaKey:!!m.meta,ctrlKey:!!m.ctrl,altKey:!!m.alt,shiftKey:!!m.shift}))})}
+};
+`+EDITOR_JS;
 
 /**
  * Build the script handed to Safari's "do JavaScript".
@@ -205,4 +353,16 @@ export function readGoalAnswer(resp, items) {
   const { choice, confidence } = resp.answers.next;
   const pick = items.find((it) => "c" + it.i === choice) || null;
   return { met, pick, confidence };
+}
+
+// ---------- guards for real (System Events) keystrokes ----------
+/** command+<key> combinations that Safari itself handles (navigation, tabs, windows, address bar). A real keystroke would hit the browser, not the page. */
+export function isBrowserShortcut(key, modifiers) {
+  if (!modifiers.includes("command")) return false;
+  if (modifiers.includes("control")) return true;
+  return /^(left|right|up|down|home|end|\[|\]|l|t|w|n|q|r|h|d|m|,|\.|\/|[0-9])$/i.test(String(key));
+}
+/** Google Docs/Sheets/Slides editors draw their own caret (canvas), so a real key lands where the page's model says, not where a click was. */
+export function isGoogleEditorUrl(url) {
+  return /^https:\/\/docs\.google\.com\/(document|spreadsheets|presentation)\//.test(String(url));
 }

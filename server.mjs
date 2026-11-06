@@ -8,7 +8,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { parseTab, pageLoaded, wrapJs, wrapJsAsync, pollJs, needsAsync, KEY_CODES, parseResult, truncate, hint, chunkString, uploadPathProblem, mimeFor, GOAL_SNAPSHOT_JS, GOAL_MET_MIN, GOAL_PICK_MIN, goalRequest, readGoalAnswer, riskyControl, pageNote } from "./lib.mjs";
+import { parseTab, pageLoaded, wrapJs, wrapJsAsync, pollJs, needsAsync, KEY_CODES, parseResult, truncate, hint, chunkString, uploadPathProblem, mimeFor, isBrowserShortcut, isGoogleEditorUrl, GOAL_SNAPSHOT_JS, GOAL_MET_MIN, GOAL_PICK_MIN, goalRequest, readGoalAnswer, riskyControl, pageNote } from "./lib.mjs";
 
 const SHOTS = join(homedir(), ".local/share/safari-mcp/shots");
 const AGENT_FILE = join(homedir(), ".local/share/safari-mcp/agent-window");
@@ -159,7 +159,7 @@ const USE_FOR = "Prefer this server for any real-world website or service (GitHu
 const server = new McpServer({ name: "safari-mcp", version: "0.3.0" }, { instructions: USE_FOR });
 
 // Tools that safari_batch can run as steps (step name = tool name without "safari_"): registered normally, and kept here with their input shape.
-const BATCHABLE = new Set(["open", "js", "read", "elements", "click", "type", "upload", "press", "dialog", "wait", "screenshot"]);
+const BATCHABLE = new Set(["open", "js", "read", "elements", "click", "type", "upload", "press", "dialog", "wait", "screenshot", "set_caret", "select_text", "edit_text"]);
 const STEPS = {};
 function reg(name, spec, handler) {
   server.registerTool(name, spec, handler);
@@ -342,15 +342,74 @@ reg("safari_elements", {
 
 reg("safari_click", {
   description:
-    "Click an element with a full pointer/mouse event sequence (works for React/base-ui/Radix controls). Find it by CSS selector and/or visible label text (contains; exact=true for equality). nth is 1-based among matches.",
+    "Click an element with a full pointer/mouse event sequence at the element's real coordinates (works for React/base-ui/Radix controls). Find it by CSS selector and/or visible label text (contains; exact=true for equality). nth is 1-based among matches. " +
+    "In editors (contenteditable, input, textarea) it also puts the REAL caret where the click landed, so a later safari_edit_text / safari_press types there (caret: start|end to force an end, none to leave the selection alone). " +
+    "x/y click at viewport coordinates instead of the element centre. Google Docs (canvas text): line:<n> clicks the nth visible text line and reports the line the caret really landed on. Never moves the user's focus or windows.",
   inputSchema: {
     selector: z.string().optional(), text: z.string().optional(), exact: z.boolean().default(false),
-    nth: z.number().default(1), anyVisibility: z.boolean().default(false), tab,
+    nth: z.number().default(1), anyVisibility: z.boolean().default(false),
+    caret: z.enum(["auto", "start", "end", "none"]).default("auto").describe("Where the caret goes in an editor: auto = at the click point."),
+    x: z.number().optional().describe("Viewport x of the click (with y)."), y: z.number().optional(),
+    line: z.number().int().optional().describe("Google Docs only: click the nth visible non-empty text line."), tab,
   },
-}, wrap(async ({ selector, text: tx, exact, nth, anyVisibility, tab: t }) => text(await runJs(t,
-  `var e=H.find({selector:${J(selector || null)},text:${J(tx || null)},exact:${exact},nth:${nth | 0},anyVisibility:${anyVisibility}});` +
-  `if(!e)throw new Error('No matching element');H.tap(e);return 'clicked '+H.desc(e)`,
-  { statements: true }))));
+}, wrap(async ({ selector, text: tx, exact, nth, anyVisibility, caret, x, y, line, tab: t }) => {
+  if (line) return text(await runJs(t, `if(!H.isDocs())throw new Error('line is for Google Docs only');var p=await H.docsPlace({line:${line | 0}});return 'clicked Google Docs line '+${line | 0}+', caret now on line '+p.line`, ASYNC_EDIT));
+  const at = x !== undefined && y !== undefined ? `,x:${x},y:${y}` : "";
+  return text(await runJs(t,
+    `var e=H.find({selector:${J(selector || null)},text:${J(tx || null)},exact:${exact},nth:${nth | 0},anyVisibility:${anyVisibility}});` +
+    `if(!e)throw new Error('No matching element');H.tap(e,{caret:${J(caret)}${at}});return 'clicked '+H.desc(e)`,
+    { statements: true }));
+}));
+
+// ---------- editors: caret, selection, text (all inside the page; no real keyboard, no foreground) ----------
+const EDIT_TARGET = {
+  selector: z.string().optional(), text: z.string().optional().describe("Match the element by its visible text (contains). On Google Docs: the text of a heading (found through the document outline)."),
+  nth: z.number().default(1),
+  line: z.number().int().optional().describe("Google Docs only: the nth visible non-empty text line from the top of the page (1-based). The page text is canvas, so lines are found from pixels and the caret position is checked afterwards."),
+  tab,
+};
+/** Page-side prologue for editing tools: resolves {e, docs} (Docs line/heading or a DOM element). */
+const target = (selector, tx, nth, line) => `var T=H.target(${J(selector || null)},${J(tx || null)},${nth | 0},${J(line || 0)});var e=T.e;var DO=T.docs||{};`;
+const ASYNC_EDIT = { async: true, timeoutMs: 25000 };
+
+reg("safari_set_caret", {
+  description:
+    "Put the real caret (collapsed selection) in an editor element, entirely inside the page: no focus change, no real keystrokes. position: start | end | point (centre of the element, or x/y viewport coordinates). " +
+    "Afterwards safari_edit_text with useSelection=true, or safari_press, acts at that caret. Works for contenteditable, input, textarea and Google Docs (line:<n> or a heading's text; the result reports the line the caret really landed on).",
+  inputSchema: { ...EDIT_TARGET, position: z.enum(["start", "end", "point"]).default("point"), x: z.number().optional(), y: z.number().optional() },
+}, wrap(async ({ selector, text: tx, nth, line, position, x, y, tab: t }) => text(await runJs(t,
+  target(selector, tx, nth, line) + `var r=await H.select(e,${J(position)},Object.assign({${x !== undefined ? `x:${x},` : ""}${y !== undefined ? `y:${y},` : ""}},DO));return {target:T.docs?'Google Docs':H.desc(e),caret:r}`,
+  ASYNC_EDIT))));
+
+reg("safari_select_text", {
+  description:
+    "Select text inside an editor element, inside the page (real Selection, no focus change, no keystrokes): the whole element (find omitted) or the first/nth occurrence of `find` within it. " +
+    "Then safari_edit_text useSelection=true replaces exactly that selection. Works for contenteditable, input, textarea and Google Docs (line:<n> or heading text selects that visual line).",
+  inputSchema: { ...EDIT_TARGET, find: z.string().optional().describe("Substring to select inside the element; omit to select all of it. Not available on Google Docs."), occurrence: z.number().default(1) },
+}, wrap(async ({ selector, text: tx, nth, line, find, occurrence, tab: t }) => text(await runJs(t,
+  target(selector, tx, nth, line) + `var r=await H.select(e,${find ? "'match'" : "'all'"},Object.assign({find:${J(find ?? null)},nth:${occurrence | 0}},DO));return {target:T.docs?'Google Docs':H.desc(e),selection:r}`,
+  ASYNC_EDIT))));
+
+reg("safari_edit_text", {
+  description:
+    "Replace or insert text in an editor WITHOUT focus stealing or real keystrokes: selects the target inside the page, then inserts through the editing pipeline (undo, input events, React/Docs listeners fire). " +
+    "Target: an element (selector/text) and what to replace: the whole element (default), `find` (a substring inside it), or useSelection=true (the selection left by safari_click / safari_set_caret / safari_select_text). " +
+    "position start|end inserts at that end instead of replacing. Returns the element's text afterwards so the change can be checked. Works for contenteditable, input, textarea and Google Docs " +
+    "(line:<n> = nth visible text line, or text = a heading's text from the outline; 'replace' replaces that visual line; the result lists the headings and the line the caret ended on).",
+  inputSchema: {
+    ...EDIT_TARGET, value: z.string().describe("New text. Empty string deletes the target."),
+    find: z.string().optional(), occurrence: z.number().default(1),
+    useSelection: z.boolean().default(false).describe("Replace the current selection as it is; selector/text then only name the editor to check."),
+    position: z.enum(["start", "end"]).optional().describe("Insert at the start/end of the element instead of replacing."),
+  },
+}, wrap(async ({ selector, text: tx, nth, line, value, find, occurrence, useSelection, position, tab: t }) => text(await runJs(t,
+  (useSelection && !selector && !tx && !line ? `var T={e:document.body,docs:{}};var e=T.e;var DO={};if(!H.isDocs()){e=document.activeElement}` : target(selector, tx, nth, line)) +
+  `var where=${J(position || (find ? "match" : "all"))};var sel=${useSelection};` +
+  `if(T.docs&&H.isDocs())return await H.docsEdit(e,${J(value)},sel?null:where,Object.assign({find:${J(find ?? null)},nth:${occurrence | 0}},DO));` +
+  `if(!sel)await H.select(e,where,{find:${J(find ?? null)},nth:${occurrence | 0}});` +
+  `var ok=H.insertText(${J(value)});if(!ok)throw new Error('the editor refused the edit');` +
+  `return {target:H.desc(e),after:(H.isField(e)?e.value:e.innerText||e.textContent).slice(0,500)}`,
+  ASYNC_EDIT))));
 
 reg("safari_type", {
   description:
@@ -450,27 +509,51 @@ try{
 }));
 
 reg("safari_press", {
-  description: "Dispatch a key (e.g. Enter, Escape, ArrowDown, Tab) to the focused element or to a selector. Synthetic events only: some controls ignore them.",
-  inputSchema: { key: z.string(), selector: z.string().optional(), tab },
-}, wrap(async ({ key, selector, tab: t }) => text(await runJs(t,
-  `var e=${J(selector || null)}?document.querySelector(${J(selector || "")}):(document.activeElement||document.body);if(!e)throw new Error('No element');H.key(e,${J(key)});return 'pressed ${key.replace(/[^\w]/g, "")}'`,
+  description: "Dispatch a key (e.g. Enter, Escape, ArrowDown, Tab, Home, a letter) to the focused element or to a selector, INSIDE the page: it can never reach Safari's own chrome or shortcuts (so Cmd+Home / Cmd+Up only move the caret in the editor, they do not navigate the browser). " +
+    "modifiers (command, option, control, shift) are sent with the event. In plain DOM editors the key's default action is performed (caret moves, extend selection, Backspace, Enter, typing); on Google Docs the event goes to Docs' own input target. Some controls still ignore synthetic events.",
+  inputSchema: { key: z.string(), selector: z.string().optional(), modifiers: z.array(z.enum(["command", "option", "control", "shift"])).default([]), tab },
+}, wrap(async ({ key, selector, modifiers, tab: t }) => text(await runJs(t,
+  `var m={meta:${modifiers.includes("command")},alt:${modifiers.includes("option")},ctrl:${modifiers.includes("control")},shift:${modifiers.includes("shift")}};` +
+  `var k=${J(key)};var e=${J(selector || null)}?document.querySelector(${J(selector || "")}):(document.activeElement||document.body);if(!e)throw new Error('No element');` +
+  `if(H.isDocs()&&!${J(selector || null)}){var sk=H.sink();if(sk){H.keyDocs(sk,k,m);return 'pressed '+k+' in Docs'}}` +
+  `var go=['keydown','keypress','keyup'].map(function(n){return e.dispatchEvent(new KeyboardEvent(n,{key:k,code:k,bubbles:true,cancelable:true,metaKey:m.meta,ctrlKey:m.ctrl,altKey:m.alt,shiftKey:m.shift}))});` +
+  `var did=go[0]&&(e.isContentEditable||H.isField(e)||H.host(e))&&!H.isField(e)?H.keyDefault(k,m):false;return 'pressed '+k+(did?' (default action applied)':'')`,
   { statements: true }))));
+
+/** Seconds since the user last touched the keyboard/mouse/trackpad (HID idle time), or Infinity when unknown. */
+function userIdleSeconds() {
+  return new Promise((res) => {
+    const p = spawn("ioreg", ["-c", "IOHIDSystem", "-d", "4"], { stdio: ["ignore", "pipe", "ignore"] });
+    let out = ""; p.stdout.on("data", (d) => (out += d));
+    p.on("close", () => { const m = /"HIDIdleTime" = (\d+)/.exec(out); res(m ? Number(m[1]) / 1e9 : Infinity); });
+    p.on("error", () => res(Infinity));
+  });
+}
+const NATIVE_KEY_MIN_IDLE = 3; // seconds the user must have been idle before a real keystroke is sent
 
 server.registerTool("safari_native_key", {
   description:
-    "Send a REAL keystroke through System Events (isTrusted, unlike safari_press). Use it when a control ignores synthetic events, e.g. Angular Material mat-select / menus on Google consoles: " +
-    "focus the control (selector), then Down/Return. The only tool that takes the foreground: it raises Safari and uses the user's keyboard for a moment, then restores the previously frontmost app and Safari window. " +
-    "Requires allowForeground=true, and needs Accessibility permission for the calling app. Prefer safari_click/safari_press first.",
+    "LAST RESORT. Sends a REAL keystroke through System Events (isTrusted), which raises Safari and uses the user's keyboard for a moment. Almost everything has a background route: " +
+    "safari_click (puts the real caret), safari_set_caret / safari_select_text / safari_edit_text (text in contenteditable, input, Google Docs), safari_press (keys, incl. Cmd/Option/Shift combos, scoped to the page). Use this only for controls that ignore all synthetic input (e.g. Angular Material mat-select). " +
+    "Guards: needs allowForeground=true on every call; refused while the user has touched the keyboard/mouse in the last 3 s; refused on Google Docs/Sheets/Slides editors; shortcuts with command/control need allowShortcut=true and are never sent to the browser's own chrome keys (Cmd+Home/Up/Left/Right/[/]/L/T/W/N/Q...). " +
+    "It checks that the target window is frontmost and focused before typing and always restores the previously frontmost app and the user's own window/tab afterwards. Needs Accessibility permission for the calling app.",
   inputSchema: {
     key: z.string().describe("Down, Up, Left, Right, Return, Tab, Space, Escape, Delete, Home, End, PageUp, PageDown; any other value is typed as text."),
     allowForeground: z.boolean().default(false).describe("Must be true: acknowledges that Safari is raised and the keyboard is used briefly."),
+    allowShortcut: z.boolean().default(false).describe("Needed to send command/control combinations (never the browser-chrome ones)."),
     selector: z.string().optional().describe("Focus this element first (CSS selector)."),
     modifiers: z.array(z.enum(["command", "option", "control", "shift"])).default([]),
     repeat: z.number().default(1),
     tab,
   },
-}, wrap(async ({ key, allowForeground, selector, modifiers, repeat, tab: t }) => {
-  if (!allowForeground) throw new Error("safari_native_key takes the foreground (raises Safari, uses your keyboard). Pass allowForeground=true when that is acceptable.");
+}, wrap(async ({ key, allowForeground, allowShortcut, selector, modifiers, repeat, tab: t }) => {
+  if (!allowForeground) throw new Error("safari_native_key takes the foreground (raises Safari, uses your keyboard). Prefer safari_click / safari_set_caret / safari_edit_text / safari_press, which stay in the background. Pass allowForeground=true only when nothing else works.");
+  if ((modifiers.includes("command") || modifiers.includes("control")) && !allowShortcut) throw new Error("command/control shortcuts need allowShortcut=true. They would hit Safari's own shortcuts if the page does not take them: use safari_press (page-scoped) instead.");
+  if (isBrowserShortcut(key, modifiers)) throw new Error(`${modifiers.join("+")}+${key} is a Safari browser shortcut (navigation/tabs/windows): refused. Use safari_press (scoped to the page, moves the caret only).`);
+  const info = await runJs(t, "return {url:location.href}", { statements: true });
+  if (isGoogleEditorUrl(info.url)) throw new Error("Real keystrokes are refused on Google Docs/Sheets/Slides (the caret there is not the DOM caret, so keys land in the wrong place). Use safari_click + safari_edit_text / safari_select_text / safari_press, which work in the page.");
+  const idle = await userIdleSeconds();
+  if (idle < NATIVE_KEY_MIN_IDLE) throw new Error(`The user touched the keyboard/mouse ${idle.toFixed(1)}s ago; not sending real keystrokes now. Retry later or use a background tool.`);
   if (selector) await runJs(t, `var e=document.querySelector(${J(selector)});if(!e)throw new Error('No element for selector');e.focus();return document.activeElement===e||e.contains(document.activeElement)`, { statements: true });
   // Remember what the user had in front so it can be put back afterwards.
   const [prevApp, prevWin, prevTab] = (await osa(`
@@ -485,6 +568,7 @@ tell application "Safari"
   end if
 end tell
 return fa & tb & wid & tb & cti`)).split("\t");
+  let targetWin = "";
   try {
     // The keystroke goes to the front window's current tab: make sure it is the requested one.
     const sel = FIND_TAB + `
@@ -494,9 +578,15 @@ on run argv
     set current tab of window (item 1 of loc) to tab (item 2 of loc) of window (item 1 of loc)
     set index of window (item 1 of loc) to 1
     activate
+    return id of window (item 1 of loc)
   end tell
 end run`;
-    await osa(sel, await tabArgs(t));
+    targetWin = await osa(sel, await tabArgs(t));
+    // Never type into whatever else is in front: Safari must be frontmost and the page must have focus.
+    await new Promise((r) => setTimeout(r, 250));
+    const front = await osa('tell application "System Events" to name of first application process whose frontmost is true');
+    if (front !== "Safari") throw new Error(`Safari did not come to the front (frontmost is ${front}); no keystroke sent.`);
+    if (!(await runJs(t, "return document.hasFocus()", { statements: true }))) throw new Error("The page does not have keyboard focus; no keystroke sent.");
     const code = KEY_CODES[key.toLowerCase()];
     const using = modifiers.length ? ` using {${modifiers.map((m) => m + " down").join(", ")}}` : "";
     const body = code !== undefined ? `key code ${code}${using}` : `keystroke ${J(key)}${using}`;
@@ -512,9 +602,13 @@ on run argv
       if (item 3 of argv as integer) > 0 then set current tab of w to tab (item 3 of argv as integer) of w
       set index of w to 1
     end try
+    try
+      -- the agent window goes back behind the user's windows
+      if (item 4 of argv) is not "" and (item 4 of argv) is not (item 2 of argv) then set index of (first window whose id is (item 4 of argv as integer)) to (count of windows)
+    end try
   end tell
   if item 1 of argv is not "Safari" then tell application (item 1 of argv) to activate
-end run`, [prevApp, prevWin, prevTab]).catch(() => {});
+end run`, [prevApp, prevWin, prevTab, targetWin]).catch(() => {});
   }
 }));
 

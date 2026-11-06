@@ -4,6 +4,6 @@
   "private": true,
   "type": "module",
   "description": "MCP server that drives the user's logged-in Safari via AppleScript (tabs, JS, click, type, wait, screenshot).",
-  "scripts": { "test": "node --test test/lib.test.mjs", "smoke": "node test/smoke.mjs" },
+  "scripts": { "test": "node --test test/lib.test.mjs", "smoke": "node test/smoke.mjs", "smoke:editor": "node test/editor-smoke.mjs" },
   "dependencies": { "@modelcontextprotocol/sdk": "^1.0.0", "zod": "^3.23.0" }
 }
