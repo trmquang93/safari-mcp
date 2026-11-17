@@ -79,3 +79,7 @@ macOS only (uses `osascript`). Node 18+.
 
 **Secrets**
 - Use `safari_extract_to_file` for values shown on a page, so they never enter the conversation. Keep any file you write out of git.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
