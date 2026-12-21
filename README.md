@@ -7,7 +7,46 @@ MCP server (stdio) that drives your real, logged-in Safari through `osascript`. 
 **Background by default.** It works in its own Safari window (the "agent window", created on first use and sent behind your windows; id kept in `~/.local/share/safari-mcp/agent-window`). `safari_open`, `safari_screenshot`, `safari_select_tab` and every default tab (`front`) act only inside that window, so your windows and current tabs are never switched. Same Safari profile, so your logins apply. The only tool that can take the foreground is `safari_native_key`, now a last resort (see *Editing without the keyboard* below).
 
 Tools: `safari_tabs`, `safari_open`, `safari_select_tab`, `safari_close_tab`, `safari_js`, `safari_read`,
-`safari_elements`, `safari_click`, `safari_set_caret`, `safari_select_text`, `safari_edit_text`, `safari_type`, `safari_upload`, `safari_press`, `safari_native_key`, `safari_dialog`, `safari_wait`, `safari_extract_to_file`, `safari_screenshot`, `safari_batch`.
+`safari_elements`, `safari_click`, `safari_set_caret`, `safari_select_text`, `safari_edit_text`, `safari_type`, `safari_upload`, `safari_press`, `safari_native_key`, `safari_dialog`, `safari_wait`, `safari_extract_to_file`, `safari_screenshot`, `safari_batch`,
+`keychain_list_logins`, `keychain_fill_login`, `keychain_save_login`, `secret_request`, `run_with_secret` (see *Saved logins and secrets*).
+
+## Saved logins and secrets (Keychain)
+Goal: sign in, or hand a token to a site, a file or a command, without the secret ever entering the conversation.
+
+| Tool | Args | Result |
+|---|---|---|
+| `keychain_list_logins` | `site?` (host or URL) | `host \| account \| server` per saved login. Never passwords, no macOS prompt. |
+| `keychain_fill_login` | `site?`, `account?`, `submit?` (false), `tab?`, `approvalSeconds?` (60) | `{ok, host, account, step: username\|password\|both, filled[], submitted}`. Two-step logins: fills the step the page shows, call again for the next. Several accounts: `{status:"choose_account", accounts[]}`. |
+| `keychain_save_login` | `server`, `account` | The USER types the password in a native hidden-input dialog; stored in the login keychain. `{ok, server, account, length}`. |
+| `secret_request` | `label`, `prompt?`, `kind?` (password\|token\|otp\|text), `target`, `remember?`, `ttlSeconds?`, `timeoutSeconds?` | Asks the user in a native hidden-input dialog and routes the answer to `target`. Result `{ok, target, length, handle?}` only; cancel/timeout give `{ok:false, status:"cancelled"\|"timed_out"\|"empty"}`. |
+| `run_with_secret` | `handle`, `env_name`, `command`, `cwd?`, `timeoutSeconds?` | Runs `command` (/bin/sh -c) with the secret as `$env_name`; stdout/stderr redacted. `{ok, exitCode, timedOut, output}`. |
+
+`secret_request` targets (`target.type`): `page` (`selector` or `text`, `tab?`, `submit?`: a field in a tab, same page rules as fill), `keychain` (`server`, `account`), `env` (`envName`: held in server memory under a handle for `run_with_secret`, single-purpose, expires after `ttlSeconds` (300, max 900), one use unless `remember: true`), `file` (`path`, `overwrite?`: mode 600, refused inside a git repo unless gitignored and untracked, never through a symlink).
+
+### Which saved logins are reachable (checked on macOS 27.2)
+| Route | Works? | Why |
+|---|---|---|
+| Login keychain through `/usr/bin/security` | **Yes**: listing is metadata only; reading a password needs the user's one-time approval | File-based keychain. |
+| iCloud Keychain / Passwords app | **No** | Lives in the data-protection keychain. `security` only reads file-based keychains, and a `SecItemCopyMatching` query from an unsigned process (Swift probe, internet passwords, synchronizable any) sees 0 items there. |
+| Safari AutoFill triggered on the page | **No** (headless) | Needs a trusted user gesture plus Touch ID / password UI; synthetic events do not start it. |
+| `ASAuthorizationPasswordProvider` / shared web credentials | **No** | Needs a signed app with the Associated Domains entitlement *and* each site's `apple-app-site-association` naming that app. HUAWEI, Google and Apple do not (per Apple's docs; not testable without such an app). |
+| Passwords-app CSV export, driving the Passwords app, reading keychain files, loosening ACLs | Not used | Excluded on purpose. |
+
+So the accounts that exist only in iCloud Keychain must be added to the login keychain once: `keychain_save_login` (user types the password). Use the registrable domain as `server` (`huawei.com` covers id1.cloud.huawei.com and developer.huawei.com; `google.com` covers accounts.google.com; `apple.com` covers idmsa.apple.com).
+
+### What the user does once
+1. For each account that lives only in iCloud Keychain (HUAWEI ID, AppGallery, Petal Ads, App Store Connect, Google Play): the model calls `keychain_save_login`; the user types the password in the dialog.
+2. First read of each item: macOS shows a Keychain dialog ("security wants to use your confidential information"). Only the user can answer it: **Always Allow** (asks for the login password) or Allow. Until then `keychain_fill_login` returns `{status:"waiting_for_keychain_approval"}` after `approvalSeconds` instead of hanging, nothing is filled, and the pending read is killed (we only stop waiting); call it again once approved. Items saved by `keychain_save_login` have an empty trusted-app list so this prompt always happens; "Always Allow" adds `/usr/bin/security`, after which any program of yours can read that item without a prompt (your choice).
+
+### Security model
+- The password exists only inside the server process: keychain -> memory -> the AppleScript text sent to `osascript` on **stdin** -> a JS string literal in the page. Never in argv (`ps`), a file, a log, an error, or a tool result. Page scripts and AppleScript are ASCII-escaped end to end. `security` is fed through `security -i` (stdin) when saving and read from its `-g` stderr line when reading.
+- Every secret tool runs behind one wrapper that redacts every spelling (raw, JSON/JS/AppleScript-escaped, URL-encoded, base64, hex) from results and errors, including failure paths. Results never contain a prefix, suffix or hash (unlike `safari_extract_to_file`, which shows the last 2 characters).
+- Anti-phishing: fill only on **https** (http://localhost only with `SAFARI_MCP_TEST_MODE=1`); the item's server must be the same **registrable domain (eTLD+1, public suffix list incl. private suffixes like github.io)** as the page's real host; IPs and bare suffixes must match exactly; the form must post to the same site over https; sign-up / change-password forms (two password fields, `autocomplete=new-password`) are refused. The host and form are checked again inside the page at fill time, so a navigation in between fills nothing. Refusals name hosts, never accounts or secrets. There is no "fill anywhere" mode.
+- `secret_request` dialogs show the destination built by the server (host + field, keychain item, memory handle, file path), not by the model; the model's label is shown apart, capped, control characters stripped. Page, file and env targets are validated **before** the dialog is shown.
+- Handles are random, expire, are bound to one purpose and one `env_name`, and unknown / expired / used / mismatched look the same.
+- Safari's own prompt: after a submitted login Safari may show its "Save Password?" sheet and bring its window forward (seen on a throwaway localhost page; it is Safari's behaviour for any password form submit, also with `safari_click`). The server never presses it, only you can ("Not Now", or turn it off in Safari > Settings > AutoFill). The tool result carries a note when this can happen.
+- Honest limits: once a secret is in the page, any tool that can read the page can read it (`safari_js` can read a password input's value). `run_with_secret` redaction is a safety net, not a sandbox: the model chooses the command, and a command that transforms the value (`rev`, split) can get it back out; the variable is also visible to `ps eww` of your own user while the command runs. The command only inherits PATH, HOME, USER, LANG, TMPDIR and the secret. Main frame only: logins inside iframes (e.g. Apple's sign-in widget) are not reachable. Only the login keychain is read.
+- Environment (set by you, not the model): `SAFARI_MCP_KEYCHAIN` = a keychain file to use instead of your default keychains; `SAFARI_MCP_AGENT_FILE` = where the agent window id is kept; `SAFARI_MCP_TEST_MODE=1` + `SAFARI_MCP_TEST_ANSWERS` are for `npm run smoke:keychain` only (they allow http://localhost and answer the dialog from a file): never set them in a real client config.
 
 ## Editing without the keyboard (what changed)
 Real keystrokes (`safari_native_key`) raise Safari and use the user's keyboard, and on Google Docs they landed on the wrong line (the caret a synthetic click saw was not the real caret; Cmd+Home even reached Safari's own shortcuts). Everything now has a background route that runs inside the page:
@@ -32,7 +71,7 @@ claude mcp add --scope user safari -- node ~/Projects/safari-mcp/server.mjs
 macOS only (uses `osascript`). Node 18+.
 
 ## Test
-`npm test` (pure helpers), `npm run smoke:editor` (local contenteditable page: click a heading, replace it, Cmd+Home stays in the page, real keys refused, frontmost app unchanged) and `npm run smoke` (spawns the server, drives a real Safari tab on `test/page.html` in the agent window, closes it, and checks that your own windows and tabs are unchanged and Safari never became the frontmost app).
+`npm test` (pure helpers, real `/usr/bin/security` on a throwaway keychain file, dialog / file / env helpers: no Safari), `npm run smoke:keychain` (real Safari agent-window tabs on throwaway localhost login pages, a throwaway keychain, dialog answers from a file; greps every tool output, the server log and `ps` for the secrets; own Safari window, closed afterwards), `npm run smoke:editor` (local contenteditable page: click a heading, replace it, Cmd+Home stays in the page, real keys refused, frontmost app unchanged) and `npm run smoke` (spawns the server, drives a real Safari tab on `test/page.html` in the agent window, closes it, and checks that your own windows and tabs are unchanged and Safari never became the frontmost app).
 
 ## Limits
 - Main frame only: no iframes, no shadow DOM. Synthetic events only (`isTrusted=false`); a few sites ignore them.
@@ -79,6 +118,7 @@ macOS only (uses `osascript`). Node 18+.
 
 **Secrets**
 - Use `safari_extract_to_file` for values shown on a page, so they never enter the conversation. Keep any file you write out of git.
+- Need a token or password from the user? `secret_request`, never the chat. Need to sign in? `keychain_fill_login`.
 
 ## License
 

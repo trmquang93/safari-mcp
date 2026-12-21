@@ -1,4 +1,5 @@
 // Pure helpers (no I/O) so they can be unit-tested without Safari.
+import { parse as parseDomain } from "tldts";
 
 /** "front" | "agent:2" (tab 2 of the agent window) | "url:foo" | "title:foo" | "2:3" (window:tab, 1-based) -> {mode, needle} */
 export function parseTab(spec) {
@@ -365,4 +366,282 @@ export function isBrowserShortcut(key, modifiers) {
 /** Google Docs/Sheets/Slides editors draw their own caret (canvas), so a real key lands where the page's model says, not where a click was. */
 export function isGoogleEditorUrl(url) {
   return /^https:\/\/docs\.google\.com\/(document|spreadsheets|presentation)\//.test(String(url));
+}
+
+// ---------- saved logins (Keychain) and secret requests ----------
+// Secrets are handled in the server process only. Nothing here logs, and everything that can end up in a tool result goes through redact().
+
+const LOCAL_HOSTS = /^(localhost|127\.0\.0\.1|\[::1\]|::1)$|\.localhost$/;
+export const isLocalHost = (h) => LOCAL_HOSTS.test(String(h || ""));
+
+/** "https://a.b/c?d", "a.b:8443" or "a.b" -> "a.b" (lowercase, no port, no trailing dot); "" when it is not a host. */
+export function hostOf(s) {
+  s = String(s ?? "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : "https://" + s);
+    return u.hostname.replace(/\.$/, "").toLowerCase();
+  } catch { return ""; }
+}
+
+/** What two hosts must share to count as the same site: the registrable domain (eTLD+1, public suffix list incl. private suffixes such as github.io); an IP, a bare suffix or a single label only equals itself. */
+export function siteKey(host) {
+  const h = String(host || "").toLowerCase();
+  if (!h) return "";
+  const p = parseDomain(h, { allowPrivateDomains: true });
+  return p.isIp ? h : p.domain || h;
+}
+
+function pageGate(u, host, allowLocalhost) {
+  const local = isLocalHost(host);
+  if (local && !allowLocalhost) return "localhost is not allowed (test mode only)";
+  if (u.protocol === "https:") return null;
+  if (u.protocol === "http:" && local && allowLocalhost) return null;
+  return "the page is " + u.protocol.replace(":", "") + "://" + host + ", not https: nothing is filled on a non-https page";
+}
+/**
+ * Anti-phishing gate for filling a saved login: the page must be https (http only on localhost when allowLocalhost, i.e. tests) and the
+ * Keychain item's server must be the same site (eTLD+1) as the page's real host. The reason names hosts, never accounts or secrets.
+ */
+export function loginHostDecision({ pageUrl, server, allowLocalhost = false }) {
+  let u;
+  try { u = new URL(pageUrl); } catch { return { ok: false, reason: "the page URL is not readable" }; }
+  const pageHost = u.hostname.replace(/\.$/, "").toLowerCase();
+  const gate = pageGate(u, pageHost, allowLocalhost);
+  if (gate) return { ok: false, reason: gate };
+  const itemHost = hostOf(server);
+  if (!itemHost) return { ok: false, reason: "the Keychain item has no usable server host" };
+  if (siteKey(itemHost) !== siteKey(pageHost)) return { ok: false, reason: "the Keychain item is for " + itemHost + " but the page is on " + pageHost };
+  return { ok: true, pageHost, itemHost };
+}
+/** Destination check for a page that receives a secret (no Keychain item involved). */
+export function pageDestinationDecision({ pageUrl, allowLocalhost = false }) {
+  let u;
+  try { u = new URL(pageUrl); } catch { return { ok: false, reason: "the page URL is not readable" }; }
+  const pageHost = u.hostname.replace(/\.$/, "").toLowerCase();
+  const gate = pageGate(u, pageHost, allowLocalhost);
+  return gate ? { ok: false, reason: gate } : { ok: true, pageHost };
+}
+/** A form that posts to another site would hand the secret over: its action must stay on the page's site (and be https, like the page). */
+export function actionDecision({ pageUrl, actionUrl, allowLocalhost = false }) {
+  if (actionUrl === null || actionUrl === undefined) return { ok: true };
+  let a, p;
+  try { a = new URL(actionUrl); p = new URL(pageUrl); } catch { return { ok: false, reason: "the form's action URL is not readable" }; }
+  const ah = a.hostname.toLowerCase(), ph = p.hostname.toLowerCase();
+  if (a.protocol !== "https:" && !(a.protocol === "http:" && allowLocalhost && isLocalHost(ah))) return { ok: false, reason: "the form posts to " + a.protocol.replace(":", "") + "://" + (ah || "(no host)") + ", not https" };
+  if (siteKey(ah) !== siteKey(ph)) return { ok: false, reason: "the form posts to " + ah + " but the page is on " + ph };
+  return { ok: true };
+}
+
+/** ASCII-only JS string literal (non-ASCII as \uXXXX), so a secret survives any text encoding between this process and the page. */
+export const asciiJs = (s) => JSON.stringify(String(s)).replace(/[\u007f-\uffff]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+/** Same for a whole generated script (valid when non-ASCII occurs only inside string literals, as in our generated code). */
+export const toAsciiJs = (code) => String(code).replace(/[\u0080-\uffff]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+/** AppleScript string literal. */
+export const appleScriptString = (s) => '"' + String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t") + '"';
+
+/** Every spelling of a secret that could reach a log or a tool result: raw, JSON/JS/AppleScript escaped, URL-encoded, base64(url), hex. */
+export function secretForms(secret) {
+  const s = String(secret ?? "");
+  if (!s) return [];
+  const inner = (q) => q.slice(1, -1);
+  const set = new Set([s, inner(JSON.stringify(s)), inner(asciiJs(s)), inner(appleScriptString(s)), inner(appleScriptString(asciiJs(s))), inner(appleScriptString(JSON.stringify(s)))]);
+  if (s.length >= 4) {
+    const b = Buffer.from(s, "utf8");
+    set.add(b.toString("base64")); set.add(b.toString("base64").replace(/=+$/, "")); set.add(b.toString("base64url"));
+    set.add(b.toString("hex")); set.add(b.toString("hex").toUpperCase());
+    set.add(encodeURIComponent(s)); set.add(encodeURI(s));
+  }
+  return [...set].filter(Boolean).sort((x, y) => y.length - x.length);
+}
+export function redact(text, secrets) {
+  let out = String(text);
+  for (const sec of secrets || []) for (const f of secretForms(sec)) out = out.split(f).join("[redacted]");
+  return out;
+}
+
+/** One quoted token for "security -i" (commands are read from stdin, so the value never appears in a process's argv). */
+export function securityQuote(s) {
+  s = String(s);
+  if (/[\0\r\n]/.test(s)) throw new Error("the value contains a line break or NUL, which cannot be stored this way");
+  return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+}
+/**
+ * add-internet-password line for "security -i". Without trustSecurity the item gets an empty trusted-app list (-T ""): every program that
+ * reads it, /usr/bin/security included, makes macOS ask the user once (Allow / Always Allow). trustSecurity is for throwaway test keychains only.
+ */
+export function addInternetPasswordLine({ server, account, label, password, keychain, trustSecurity = false }) {
+  const q = securityQuote;
+  const parts = ["add-internet-password", "-U", "-s", q(server), "-a", q(account), "-l", q(label || server + " (" + account + ")"), "-r", "htps"];
+  if (!trustSecurity) parts.push("-T", '""');
+  parts.push("-w", q(password));
+  if (keychain) parts.push(q(keychain));
+  return parts.join(" ") + "\n";
+}
+/** The "password:" line that security find-internet-password -g prints on stderr: 0xHEX  "rendering" (anything not plain) or "plain". null when absent. */
+export function parsePasswordLine(stderr) {
+  const m = /^password: (.*)$/m.exec(String(stderr));
+  if (!m) return null;
+  const v = m[1];
+  const hex = /^0x([0-9A-Fa-f]*)(?:\s+".*")?\s*$/.exec(v);
+  if (hex) return Buffer.from(hex[1], "hex").toString("utf8");
+  const q = /^"(.*)"\s*$/.exec(v);
+  if (q) return q[1].replace(/\\([0-7]{3})/g, (_, o) => String.fromCharCode(parseInt(o, 8)));
+  return v === "" ? "" : null;
+}
+
+/** Parses security dump-keychain (no -d: metadata only, no secrets) into internet-password items. */
+export function parseKeychainDump(text) {
+  const items = [];
+  let cur = null;
+  const val = (type, raw) => {
+    raw = raw.trim();
+    if (raw.startsWith("<NULL>")) return null;
+    const hex = /^0x([0-9A-Fa-f]+)\s*(?:"(.*)")?$/.exec(raw);
+    if (hex) return type === "blob" ? Buffer.from(hex[1], "hex").toString("utf8").replace(/\0+$/, "") : hex[2] ?? (parseInt(hex[1], 16) ? hex[1] : null);
+    const q = /^"(.*)"$/.exec(raw);
+    return q ? q[1] : raw;
+  };
+  for (const line of String(text).split("\n")) {
+    const c = /^class: (.*)$/.exec(line);
+    if (c) { cur = c[1].trim() === '"inet"' ? {} : null; if (cur) items.push(cur); continue; }
+    if (/^keychain: /.test(line)) { cur = null; continue; }
+    if (!cur) continue;
+    const a = /^\s+"(\w{4})"<(\w+)>=(.*)$/.exec(line);
+    if (a) {
+      const v = val(a[2], a[3]);
+      if (a[1] === "srvr") cur.server = v; else if (a[1] === "acct") cur.account = v; else if (a[1] === "ptcl") cur.protocol = v; else if (a[1] === "path") cur.path = v;
+      continue;
+    }
+    const l = /^\s+0x00000007 <blob>=(.*)$/.exec(line);
+    if (l) cur.label = val("blob", l[1]);
+  }
+  return items.filter((i) => i.server && i.account).map((i) => ({ server: i.server, host: hostOf(i.server), account: i.account, protocol: i.protocol || null, label: i.label || null }));
+}
+
+/** In-memory holder for secrets that must never reach the model: opaque handle -> value, bound to one purpose and name, expiring, limited uses. */
+export class SecretStore {
+  constructor({ now = Date.now, ttlMs = 300000, maxTtlMs = 900000, random = (n) => Array.from({ length: n }, () => Math.floor(Math.random() * 256)) } = {}) {
+    Object.assign(this, { now, ttlMs, maxTtlMs, random });
+    this.map = new Map();
+  }
+  put({ value, purpose, bind, uses = 1, ttlMs }) {
+    this.purge();
+    const handle = "sh_" + Buffer.from(this.random(12)).toString("hex");
+    this.map.set(handle, { value, purpose, bind, uses, expires: this.now() + Math.min(ttlMs || this.ttlMs, this.maxTtlMs) });
+    return handle;
+  }
+  /** Returns the value for the right purpose and binding, or throws one generic error (unknown, expired, used up and mismatched look the same). */
+  use(handle, purpose, bind) {
+    this.purge();
+    const e = this.map.get(String(handle));
+    if (!e || e.purpose !== purpose || e.bind !== bind) throw new Error("unknown, expired, used-up or mismatched secret handle");
+    if (--e.uses <= 0) this.map.delete(String(handle));
+    return e.value;
+  }
+  purge() { for (const [h, e] of this.map) if (e.expires <= this.now()) this.map.delete(h); }
+  get size() { this.purge(); return this.map.size; }
+}
+
+/** Text shown in the native secret dialog. destination is built by the server, never by the model; the model's words are shown apart and capped. */
+export function dialogText({ label, prompt, destination }) {
+  const clean = (s, n) => String(s ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, n);
+  const lines = ["Destination: " + clean(destination, 300), "", "Requested: " + clean(label, 120)];
+  if (prompt) lines.push(clean(prompt, 300));
+  lines.push("", "What you type goes straight there. The assistant never sees it.");
+  return lines.join("\n");
+}
+/** Output of the dialog script: "OK<newline>value" | "CANCEL" | "TIMEOUT". */
+export function parseDialogOutput(out) {
+  out = String(out).replace(/\n$/, "");
+  if (out === "CANCEL") return { status: "cancelled" };
+  if (out === "TIMEOUT") return { status: "timed_out" };
+  if (out.startsWith("OK\n")) { const v = out.slice(3); return v ? { status: "ok", value: v } : { status: "empty" }; }
+  return { status: "failed" };
+}
+export const DIALOG_SCRIPT = [
+  "on run argv",
+  "  try",
+  '    set r to display dialog (item 1 of argv) default answer "" with hidden answer with title (item 2 of argv) buttons {"Cancel", "OK"} default button "OK" cancel button "Cancel" giving up after ((item 3 of argv) as integer) with icon caution',
+  '    if gave up of r then return "TIMEOUT"',
+  '    return "OK" & linefeed & (text returned of r)',
+  "  on error number -128",
+  '    return "CANCEL"',
+  "  end try",
+  "end run",
+].join("\n");
+
+const ENV_DENY = /^(PATH|HOME|SHELL|USER|LOGNAME|IFS|PWD|OLDPWD|TMPDIR|NODE_OPTIONS|NODE_PATH|BASH_ENV|ENV|ZDOTDIR|PS4|PROMPT_COMMAND|(DYLD|LD)_.*)$/;
+/** Name of the environment variable a secret may be exposed as; null when fine. */
+export function envNameProblem(name) {
+  if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(String(name))) return "env_name must look like MY_TOKEN (letters, digits, underscore)";
+  if (ENV_DENY.test(name)) return name + " is a variable that changes how programs start; pick another name";
+  return null;
+}
+
+// ---- page side: finding the login fields. Runs in the page (plain ES); never reads or returns a password input's value. ----
+/** Statements that define uf (username field), pw (password field), form, formAction and step for the visible login form. */
+export const LOGIN_FIELDS_JS = String.raw`
+function ord(a,b){return a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING?-1:1}
+var HINT=/user|login|signin|email|mail|account|phone|mobile|tel|identifier|uid/i;
+function hint(e){return [e.getAttribute('autocomplete'),e.name,e.id,e.placeholder,e.getAttribute('aria-label'),e.type==='email'?'email':''].join(' ')}
+var ins=[].slice.call(document.querySelectorAll('input')).filter(function(e){return H.vis(e)&&!e.disabled});
+var pws=ins.filter(function(e){return e.type==='password'});
+var texts=ins.filter(function(e){return /^(text|email|tel|)$/.test(e.getAttribute('type')||'text')&&!e.readOnly});
+var pw=pws[0]||null,uf=null;
+if(pw){
+ var before=texts.filter(function(e){return ord(e,pw)<0&&(!pw.form||e.form===pw.form)});
+ var hb=before.filter(function(e){return HINT.test(hint(e))});
+ uf=(hb.length?hb:before).slice(-1)[0]||null;
+}else{
+ var ha=texts.filter(function(e){return HINT.test(hint(e))});
+ if(ha.length)uf=ha[0];
+ else{var f0=texts[0];if(f0&&texts.filter(function(e){return e.form===f0.form}).length===1)uf=f0}
+}
+var form=((pw||uf)&&(pw||uf).form)||null;
+var formAction=null;
+if(form){var act=form.getAttribute('action');try{formAction=new URL(act||'',document.baseURI).href}catch(e){formAction='invalid:'}}
+var step=pw&&uf?'both':pw?'password':uf?'username':'none';
+function dsc(e){return e?e.tagName.toLowerCase()+'[type='+(e.getAttribute('type')||'text')+']'+(e.name?'[name='+e.name+']':e.id?'#'+e.id:''):null}
+`;
+/** Read-only look at the page: where it is, which login step it shows, where the form posts. No values. */
+export const LOGIN_PROBE_JS = LOGIN_FIELDS_JS +
+  "var newPw=!!pw&&/new-password/.test(pw.getAttribute('autocomplete')||'');" +
+  "return {href:location.href,step:step,passwordFields:pws.length,newPassword:newPw,formAction:formAction,userField:dsc(uf),passwordField:dsc(pw)}";
+const SUBMIT_JS =
+  "var btn=null;" +
+  "if(form){btn=[].slice.call(form.querySelectorAll('button,input[type=submit]')).filter(function(b){return H.vis(b)&&!b.disabled&&(b.type||'submit')==='submit'})[0]||null}" +
+  "if(!btn){btn=H.all({selector:'button,input[type=submit],[role=button]'}).filter(function(b){return /^(sign in|log in|login|continue|next|submit)/i.test(H.label(b))})[0]||null}" +
+  "if(btn){setTimeout(function(){H.tap(btn,{caret:'none'})},150);sub='click'}" +
+  "else if(form&&form.requestSubmit){setTimeout(function(){form.requestSubmit()},150);sub='form'}" +
+  "else if(last){setTimeout(function(){H.key(last,'Enter')},150);sub='enter'}";
+/** Fill: re-finds the fields, checks the page is still the probed one, sets values (native setter + events), optionally submits. Returns which steps were filled; never a value. */
+export function loginFillJs({ host, protocol, step, formAction, user, password, submit }) {
+  return LOGIN_FIELDS_JS +
+    "var X={host:" + JSON.stringify(host) + ",proto:" + JSON.stringify(protocol) + ",step:" + JSON.stringify(step) + ",action:" + JSON.stringify(formAction) + ",user:" + JSON.stringify(user ?? null) + ",pw:" + (password === null || password === undefined ? "null" : asciiJs(password)) + "};" +
+    "if(location.hostname.toLowerCase()!==X.host||location.protocol!==X.proto)throw new Error('the page changed (now '+location.hostname+'); nothing was filled');" +
+    "if(String(formAction)!==String(X.action)||step!==X.step)throw new Error('the login form changed; nothing was filled');" +
+    "var done=[],last=null,sub=null;" +
+    "if(X.user!==null&&uf){H.setValue(uf,X.user);if(uf.value.length!==X.user.length)throw new Error('the page did not keep the username');done.push('username');last=uf}" +
+    "if(X.pw!==null&&pw){H.setValue(pw,X.pw);if(pw.value.length!==X.pw.length)throw new Error('the page did not keep the password');done.push('password');last=pw}" +
+    "if(!done.length)throw new Error('no field was filled');" +
+    (submit ? SUBMIT_JS : "") +
+    "X=null;return {filled:done,submitted:sub}";
+}
+/** Field for secret_request page targets: probe (no values) and fill. */
+export function fieldProbeJs({ selector, text, nth }) {
+  return "var e=H.find({selector:" + JSON.stringify(selector || null) + ",text:" + JSON.stringify(text || null) + ",nth:" + ((nth | 0) || 1) + "});if(!e)throw new Error('No matching visible field');e=H.fieldFor(e);" +
+    "if(/^(file|checkbox|radio|button|submit|hidden)$/.test(e.getAttribute('type')||''))throw new Error('that is not a text field');" +
+    "var f=e.form,a=null;if(f){try{a=new URL(f.getAttribute('action')||'',document.baseURI).href}catch(x){a='invalid:'}}" +
+    "var t=(e.getAttribute('type')||e.tagName.toLowerCase());var nm=e.getAttribute('aria-label')||e.placeholder||e.name||e.id||'';" +
+    "return {href:location.href,formAction:a,field:t+(nm?' \"'+String(nm).slice(0,60)+'\"':'')}";
+}
+export function fieldFillJs({ selector, text, nth, host, protocol, formAction, value, submit }) {
+  return "var e=H.find({selector:" + JSON.stringify(selector || null) + ",text:" + JSON.stringify(text || null) + ",nth:" + ((nth | 0) || 1) + "});if(!e)throw new Error('No matching visible field');e=H.fieldFor(e);" +
+    "var V=" + asciiJs(value) + ";" +
+    "if(location.hostname.toLowerCase()!==" + JSON.stringify(host) + "||location.protocol!==" + JSON.stringify(protocol) + ")throw new Error('the page changed (now '+location.hostname+'); nothing was filled');" +
+    "var f=e.form,a=null;if(f){try{a=new URL(f.getAttribute('action')||'',document.baseURI).href}catch(x){a='invalid:'}}" +
+    "if(String(a)!==" + JSON.stringify(String(formAction)) + ")throw new Error('the form changed; nothing was filled');" +
+    "H.setValue(e,V);if((e.isContentEditable?e.innerText:e.value).length!==V.length)throw new Error('the page did not keep the value');V=null;" +
+    "var form=f,last=e,sub=null;" + (submit ? SUBMIT_JS : "") + "return {submitted:sub}";
 }

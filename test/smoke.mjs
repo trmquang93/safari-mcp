@@ -29,7 +29,11 @@ on run argv
   tell application "Safari"
     repeat with w in windows
       if (id of w) is not aid then
-        set out to out & "win " & (id of w) & " cur=" & (index of current tab of w) & linefeed
+        set cur to 0
+        try
+          set cur to index of current tab of w
+        end try
+        set out to out & "win " & (id of w) & " cur=" & cur & linefeed
         repeat with x in tabs of w
           try
             set out to out & "  " & (URL of x) & linefeed
@@ -40,7 +44,7 @@ on run argv
   end tell
   return out
 end run`;
-const agentFile = join(homedir(), ".local/share/safari-mcp/agent-window");
+const agentFile = process.env.SAFARI_MCP_AGENT_FILE || join(homedir(), ".local/share/safari-mcp/agent-window"); // set it to run in a window of its own
 const snap = () => {
   let id = "0"; try { id = readFileSync(agentFile, "utf8").trim() || "0"; } catch {}
   return execFileSync("osascript", ["-", id], { input: SNAP }).toString();
@@ -55,6 +59,8 @@ const tools = (await client.listTools()).tools.map((t) => t.name);
 console.log("tools:", tools.join(", "));
 assert.ok(tools.length >= 12 && tools.includes("safari_batch"));
 
+// The agent window is created on first use; make sure it exists before counting its tabs (a fresh run has none).
+await call("safari_close_tab", { tab: (await call("safari_open", { url: "about:blank" })).t.split(" ")[0] });
 const agentTabsBefore = await agentTabCount();
 const url = "file://" + join(here, "page.html");
 const { t: ref } = await call("safari_open", { url });

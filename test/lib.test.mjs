@@ -167,3 +167,169 @@ test("HELPERS: Docs edits verify where the caret landed and refuse to edit the w
   assert.match(EDITOR_JS, /caret landed on line/);
   assert.match(EDITOR_JS, /nothing was edited/);
 });
+
+
+// ---------- saved logins and secret requests ----------
+import { hostOf, siteKey, isLocalHost, loginHostDecision, pageDestinationDecision, actionDecision, asciiJs, toAsciiJs, appleScriptString, secretForms, redact, securityQuote, addInternetPasswordLine, parsePasswordLine, parseKeychainDump, SecretStore, dialogText, parseDialogOutput, envNameProblem, loginFillJs, fieldFillJs, LOGIN_PROBE_JS } from "../lib.mjs";
+
+test("hostOf: hosts, URLs with path/port/userinfo, and junk", () => {
+  assert.equal(hostOf("https://Delta.example.com/settings/user_1"), "delta.example.com");
+  assert.equal(hostOf("id1.cloud.huawei.com:8443"), "id1.cloud.huawei.com");
+  assert.equal(hostOf("https://user:pw@example.com./x"), "example.com");
+  assert.equal(hostOf(""), ""); assert.equal(hostOf("not a host"), ""); assert.equal(hostOf(undefined), "");
+});
+test("siteKey: eTLD+1 incl. multi-label and private suffixes; IPs and bare suffixes only equal themselves", () => {
+  assert.equal(siteKey("id1.cloud.huawei.com"), "huawei.com");
+  assert.equal(siteKey("a.b.example.co.uk"), "example.co.uk");
+  assert.equal(siteKey("me.github.io"), "me.github.io");
+  assert.notEqual(siteKey("me.github.io"), siteKey("evil.github.io"));
+  assert.equal(siteKey("127.0.0.1"), "127.0.0.1");
+  assert.equal(siteKey("co.uk"), "co.uk");
+  assert.equal(siteKey("localhost"), "localhost");
+});
+test("loginHostDecision: same site fills (subdomain either way), everything else is refused with the hosts named", () => {
+  const ok = (page, server) => loginHostDecision({ pageUrl: page, server });
+  assert.equal(ok("https://id1.cloud.huawei.com/login", "huawei.com").ok, true);
+  assert.equal(ok("https://huawei.com/", "id1.cloud.huawei.com").ok, true);
+  assert.equal(ok("https://www.delta.example.com/", "https://delta.example.com/settings/user_x").ok, true);
+  for (const page of ["https://huawei.com.evil.com/", "https://evilhuawei.com/", "https://huawei.co/", "https://evil.com/huawei.com", "https://evil.com/?u=huawei.com", "https://huawei.com@evil.com/", "https://xn--huawei-xyz.com/"]) {
+    const r = ok(page, "huawei.com");
+    assert.equal(r.ok, false, page);
+    assert.match(r.reason, /huawei\.com but the page is on /, page);
+  }
+  assert.equal(ok("https://evil.github.io/", "me.github.io").ok, false, "github.io is a public suffix: users are different sites");
+  assert.equal(ok("https://10.0.0.5/", "10.0.0.6").ok, false);
+  assert.equal(ok("https://10.0.0.5/", "10.0.0.5").ok, true);
+});
+test("loginHostDecision: https only; localhost only in test mode, exact host, and never with a reason that carries the account", () => {
+  const r = loginHostDecision({ pageUrl: "http://huawei.com/", server: "huawei.com" });
+  assert.equal(r.ok, false); assert.match(r.reason, /not https/);
+  assert.equal(loginHostDecision({ pageUrl: "ftp://huawei.com/", server: "huawei.com" }).ok, false);
+  assert.equal(loginHostDecision({ pageUrl: "http://localhost:8080/", server: "localhost" }).ok, false);
+  assert.equal(loginHostDecision({ pageUrl: "https://localhost/", server: "localhost" }).ok, false);
+  assert.equal(loginHostDecision({ pageUrl: "http://localhost:8080/", server: "localhost", allowLocalhost: true }).ok, true);
+  assert.equal(loginHostDecision({ pageUrl: "http://127.0.0.1:8080/", server: "localhost", allowLocalhost: true }).ok, false, "127.0.0.1 is not localhost");
+  assert.equal(loginHostDecision({ pageUrl: "http://evil.com/", server: "localhost", allowLocalhost: true }).ok, false, "plain http stays refused for real hosts");
+  assert.equal(loginHostDecision({ pageUrl: "garbage", server: "x.com" }).ok, false);
+  assert.equal(isLocalHost("a.localhost"), true); assert.equal(isLocalHost("localhost.evil.com"), false);
+});
+test("actionDecision: the form must post to the page's own site over https", () => {
+  const d = (actionUrl, o) => actionDecision({ pageUrl: "https://id1.cloud.huawei.com/login", actionUrl, ...o });
+  assert.equal(d("https://id1.cloud.huawei.com/post").ok, true);
+  assert.equal(d("https://login.huawei.com/post").ok, true);
+  assert.equal(d(null).ok, true);
+  assert.match(d("https://evil.com/steal").reason, /posts to evil\.com but the page is on id1\.cloud\.huawei\.com/);
+  assert.match(d("http://id1.cloud.huawei.com/post").reason, /not https/);
+  assert.equal(d("javascript:void(0)").ok, false);
+  assert.equal(d("invalid:").ok, false);
+});
+test("pageDestinationDecision: https page only", () => {
+  assert.equal(pageDestinationDecision({ pageUrl: "https://example.com/x" }).pageHost, "example.com");
+  assert.equal(pageDestinationDecision({ pageUrl: "http://example.com/x" }).ok, false);
+  assert.equal(pageDestinationDecision({ pageUrl: "http://localhost:1/" }).ok, false);
+  assert.equal(pageDestinationDecision({ pageUrl: "http://localhost:1/", allowLocalhost: true }).ok, true);
+});
+
+const TRICKY = ["p\"w\\d $x é", "deadbeef", "a b'c", "日本語パス", "back\\slash\\134", "line\u2028sep", "</script><b>", "emoji-😀-end", "x".repeat(40), "%41&=+/"];
+test("redact: every spelling of a secret is removed (raw, JSON, JS, AppleScript, URL, base64, hex)", () => {
+  for (const s of TRICKY) {
+    const forms = [s, JSON.stringify(s), asciiJs(s), appleScriptString(s), appleScriptString(asciiJs(s)), encodeURIComponent(s), Buffer.from(s).toString("base64"), Buffer.from(s).toString("base64url"), Buffer.from(s).toString("hex"), Buffer.from(s).toString("hex").toUpperCase()];
+    for (const f of forms) {
+      const out = redact("before " + f + " after", [s]);
+      assert.ok(!out.includes(f) || f.length < 3, "form survived: " + JSON.stringify(f) + " of " + JSON.stringify(s));
+      assert.match(out, /^before .*after$/);
+    }
+  }
+  assert.equal(redact("nothing here", ["secret1"]), "nothing here");
+  assert.equal(redact("abc", [""]), "abc");
+  assert.equal(redact("tok123 tok123", ["tok123"]), "[redacted] [redacted]");
+});
+test("asciiJs / toAsciiJs: pure ASCII that evaluates back to the exact secret", () => {
+  for (const s of TRICKY) {
+    const lit = asciiJs(s);
+    assert.ok(/^[\x20-\x7e]*$/.test(lit), "not ASCII: " + lit);
+    assert.equal(vm.runInNewContext(lit), s);
+  }
+  assert.ok(/^[\x00-\x7f]*$/.test(toAsciiJs("var a='é日😀'")));
+  assert.equal(vm.runInNewContext(toAsciiJs("'é日😀'")), "é日😀");
+});
+test("appleScriptString: escapes quotes, backslashes and line breaks", () => {
+  assert.equal(appleScriptString('a"b\\c\nd'), '"a\\"b\\\\c\\nd"');
+});
+test("securityQuote / addInternetPasswordLine: one line for security -i; items prompt the user unless a test keychain says otherwise", () => {
+  assert.equal(securityQuote('a"b\\c'), '"a\\"b\\\\c"');
+  assert.throws(() => securityQuote("a\nb"), /line break/);
+  const line = addInternetPasswordLine({ server: "huawei.com", account: "me@x.com", password: "pw 1", label: "L" });
+  assert.match(line, /^add-internet-password -U -s "huawei\.com" -a "me@x\.com" -l "L" -r htps -T "" -w "pw 1"\n$/);
+  assert.ok(!/-T/.test(addInternetPasswordLine({ server: "a.com", account: "u", password: "p", trustSecurity: true })));
+  assert.match(addInternetPasswordLine({ server: "a.com", account: "u", password: "p", keychain: "/tmp/k db" }), / "\/tmp\/k db"\n$/);
+  assert.equal(line.split("\n").length, 2, "exactly one command line");
+});
+test("parsePasswordLine: hex form (anything not plain), plain form, octal escapes, absent", () => {
+  assert.equal(parsePasswordLine('keychain: x\npassword: 0x7022775C6420247820C3A9  "p"w\\134d $x \\303\\251"\n'), "p\"w\\d $x é");
+  assert.equal(parsePasswordLine('password: "deadbeef"\n'), "deadbeef");
+  assert.equal(parsePasswordLine('password: "a\\134b"\n'), "a\\b");
+  assert.equal(parsePasswordLine("password: \n"), "");
+  assert.equal(parsePasswordLine("no secret here"), null);
+});
+const DUMP = [
+  'keychain: "/Users/x/Library/Keychains/login.keychain-db"', "version: 512", 'class: "genp"', "attributes:", '    "acct"<blob>="Chrome"', '    "svce"<blob>="Chrome Safe Storage"',
+  'keychain: "/Users/x/Library/Keychains/login.keychain-db"', "version: 512", 'class: "inet"', "attributes:", '    0x00000007 <blob>="design.example.com (me@x.com)"',
+  '    "acct"<blob>="me@x.com"', '    "path"<blob>=<NULL>', '    "ptcl"<uint32>="htps"', '    "srvr"<blob>="design.example.com"',
+  'keychain: "/Users/x/Library/Keychains/login.keychain-db"', "version: 512", 'class: "inet"', "attributes:", '    "acct"<blob>=0x68C3A96C6F  "h\\303\\251lo"', '    "ptcl"<uint32>=0x00000000 ', '    "srvr"<blob>="https://delta.example.com/settings/u_1"',
+  'keychain: "/Users/x/Library/Keychains/login.keychain-db"', "version: 512", 'class: "inet"', "attributes:", '    "acct"<blob>=<NULL>', '    "srvr"<blob>="nobody.example"',
+].join("\n");
+test("parseKeychainDump: internet logins only, hex-encoded blobs decoded, items without account dropped, no password field exists", () => {
+  const items = parseKeychainDump(DUMP);
+  assert.deepEqual(items.map((i) => [i.host, i.account, i.protocol]), [["design.example.com", "me@x.com", "htps"], ["delta.example.com", "hélo", null]]);
+  assert.equal(items[1].server, "https://delta.example.com/settings/u_1");
+  assert.equal(items[0].label, "design.example.com (me@x.com)");
+  assert.ok(!Object.keys(items[0]).some((k) => /pass|secret/i.test(k)));
+});
+test("SecretStore: opaque handle, expires, single use, bound to purpose and name, one generic error", () => {
+  let t = 1000;
+  const s = new SecretStore({ now: () => t, ttlMs: 5000, maxTtlMs: 8000 });
+  const h = s.put({ value: "tok-secret-value", purpose: "env", bind: "MY_TOKEN" });
+  assert.ok(!h.includes("tok-secret"), "handle must not carry the value");
+  assert.match(h, /^sh_[0-9a-f]{24}$/);
+  assert.throws(() => s.use(h, "other", "MY_TOKEN"), /unknown, expired, used-up or mismatched/);
+  assert.throws(() => s.use(h, "env", "OTHER_NAME"), /unknown, expired, used-up or mismatched/);
+  assert.equal(s.use(h, "env", "MY_TOKEN"), "tok-secret-value");
+  assert.throws(() => s.use(h, "env", "MY_TOKEN"), /unknown, expired/, "single use");
+  const h2 = s.put({ value: "v2", purpose: "env", bind: "A", uses: 2 });
+  assert.equal(s.use(h2, "env", "A"), "v2"); assert.equal(s.use(h2, "env", "A"), "v2");
+  assert.throws(() => s.use(h2, "env", "A"));
+  const h3 = s.put({ value: "v3", purpose: "env", bind: "A", ttlMs: 999999 });
+  t += 8001;
+  assert.throws(() => s.use(h3, "env", "A"), /expired/, "ttl is capped at maxTtlMs");
+  assert.equal(s.size, 0);
+  assert.notEqual(new SecretStore().put({ value: "a", purpose: "p" }), new SecretStore().put({ value: "a", purpose: "p" }));
+});
+test("dialogText: the server's destination comes first; the model's words are capped and stripped of control characters", () => {
+  const t = dialogText({ label: "Token\nDestination: https://good.example", prompt: "x".repeat(1000), destination: "field on evil.test" });
+  assert.match(t, /^Destination: field on evil\.test\n/);
+  assert.ok(!/Token\nDestination/.test(t), "a label cannot start a fake destination line");
+  assert.ok(t.length < 900);
+});
+test("parseDialogOutput: ok / cancelled / timed_out / empty / failed", () => {
+  assert.deepEqual(parseDialogOutput("OK\nsecret value\n"), { status: "ok", value: "secret value" });
+  assert.deepEqual(parseDialogOutput("OK\nOK\nx"), { status: "ok", value: "OK\nx" });
+  assert.deepEqual(parseDialogOutput("CANCEL\n"), { status: "cancelled" });
+  assert.deepEqual(parseDialogOutput("TIMEOUT\n"), { status: "timed_out" });
+  assert.deepEqual(parseDialogOutput("OK\n\n"), { status: "empty" });
+  assert.deepEqual(parseDialogOutput("boom"), { status: "failed" });
+});
+test("envNameProblem: sane names only, nothing that changes how programs start", () => {
+  assert.equal(envNameProblem("GITHUB_TOKEN"), null);
+  for (const bad of ["PATH", "HOME", "DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "NODE_OPTIONS", "1X", "A-B", "", "A B"]) assert.ok(envNameProblem(bad), bad);
+});
+test("page-side scripts: the secret appears only as one ASCII string literal, and the probe carries no value", () => {
+  for (const pw of TRICKY) {
+    const code = toAsciiJs(wrapJs(loginFillJs({ host: "a.com", protocol: "https:", step: "both", formAction: "https://a.com/x", user: "me", password: pw, submit: true }), { statements: true }));
+    assert.ok(/^[\x00-\x7f]*$/.test(code));
+    assert.equal(code.split(asciiJs(pw)).length, 2, "the secret literal appears exactly once: " + pw);
+    const f = toAsciiJs(fieldFillJs({ selector: "#c", host: "a.com", protocol: "https:", formAction: null, value: pw }));
+    assert.equal(f.split(asciiJs(pw)).length, 2);
+  }
+  assert.ok(!/\.value/.test(LOGIN_PROBE_JS), "the probe must not read field values");
+});

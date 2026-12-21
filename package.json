@@ -9,12 +9,14 @@
     "url": "git+https://github.com/trmquang93/safari-mcp.git"
   },
   "scripts": {
-    "test": "node --test test/lib.test.mjs",
+    "test": "node --test test/lib.test.mjs test/keychain.test.mjs test/secrets.test.mjs",
+    "smoke:keychain": "node test/keychain-smoke.mjs",
     "smoke": "node test/smoke.mjs",
     "smoke:editor": "node test/editor-smoke.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
+    "tldts": "^7.6.10",
     "zod": "^3.23.0"
   }
 }
