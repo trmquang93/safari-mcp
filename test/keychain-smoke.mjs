@@ -1,4 +1,4 @@
-// End-to-end for keychain_fill_login / secret_request / run_with_secret: a real Safari tab (agent window) on a throwaway localhost login page,
+// End-to-end for keychain_fill_login: a real Safari tab (agent window) on a throwaway localhost login page,
 // a throwaway keychain file, answers to the secret dialog read from a file (test mode). No real account, site or keychain is touched.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -13,6 +13,9 @@ import { fileURLToPath } from "node:url";
 import { addLogin } from "../keychain.mjs";
 import { secretForms } from "../lib.mjs";
 import { throwawayKeychain, psSampler } from "./fixture.mjs";
+
+// it runs /usr/bin/security, also a dump of the login keychain (metadata): macOS can put a question on the screen, so only when asked for
+if (process.env.SAFARI_MCP_REAL_KEYCHAIN !== "1") { console.log("SKIPPED: set SAFARI_MCP_REAL_KEYCHAIN=1 to run it against the real /usr/bin/security"); process.exit(0); }
 
 const here = dirname(fileURLToPath(import.meta.url));
 const rnd = (n) => randomBytes(n).toString("hex");
@@ -77,13 +80,9 @@ const URL_OF = (path, host = "localhost") => "http://" + host + ":" + PORT + pat
 const kc = await throwawayKeychain();
 await addLogin({ server: "localhost", account: "smoke-user", password: PW_MAIN, keychain: kc.path, trustSecurity: true });
 const dir = mkdtempSync(join(tmpdir(), "smcp-e2e-"));
-const answers = join(dir, "answers.json");
 // Stand-in for /usr/bin/security that hangs on password reads while the flag file exists (what an open Keychain approval prompt looks like).
 const fakeSecurity = join(dir, "security");
 writeFileSync(fakeSecurity, "#!/bin/sh\nif [ \"$1\" = find-internet-password ] && [ -e \"" + join(dir, "hang") + "\" ]; then echo $$ > \"" + join(dir, "sec.pid") + "\"; exec sleep 60; fi\nexec /usr/bin/security \"$@\"\n", { mode: 0o755 });
-const setAnswers = (list) => writeFileSync(answers, JSON.stringify(list));
-const pending = () => JSON.parse(readFileSync(answers, "utf8")).length;
-setAnswers([]);
 
 const ALL = [];
 const errLog = { text: "" };
@@ -94,7 +93,7 @@ const connect = async (extraEnv) => {
   transport.stderr?.on("data", (d) => (errLog.text += d));
   return c;
 };
-const client = await connect({ SAFARI_MCP_TEST_MODE: "1", SAFARI_MCP_TEST_ANSWERS: answers, SAFARI_MCP_TEST_SECURITY: fakeSecurity });
+const client = await connect({ SAFARI_MCP_TEST_MODE: "1", SAFARI_MCP_TEST_SECURITY: fakeSecurity });
 const callOn = (c) => async (name, args = {}) => {
   mark = name + " " + JSON.stringify(args).slice(0, 80);
   if (args.submit || args.target?.submit || args.text === "Sign in") lastSubmit = Date.now();
@@ -212,75 +211,7 @@ try {
   await ok("safari_wait", { selector: "#p", timeoutSeconds: 10, tab });
   assert.equal(j(await ok("keychain_fill_login", { tab, account: "smoke-user" })).ok, true, "after approval the same call works");
 
-  // 5. secret_request -> page (one-time code, submitted)
-  const otpTab = await open("/otp");
-  setAnswers([OTP]);
-  const o1 = j(await ok("secret_request", { label: "Verification code", kind: "otp", target: { type: "page", selector: "#c", submit: true, tab: otpTab } }));
-  assert.deepEqual([o1.ok, o1.target, o1.length, o1.submitted], [true, "page", OTP.length, "click"]);
-  assert.deepEqual(Object.keys(o1).sort(), ["host", "length", "ok", "submitted", "target"], "only ok/target/length (+host, submitted): nothing derived from the value");
-  await ok("safari_wait", { text: "welcome", timeoutSeconds: 10, tab: otpTab });
-  assert.equal(received.at(-1).code, OTP);
-  // 5b. page target, no submit, a field picked by label
-  const tf = await open("/tokenform");
-  setAnswers([TOKEN_FIELD]);
-  const t1 = j(await ok("secret_request", { label: "API token", kind: "token", target: { type: "page", text: "API token", tab: tf } }));
-  assert.equal(t1.length, TOKEN_FIELD.length);
-  assert.equal(await js(tf, "document.getElementById('t').value.length+','+document.getElementById('t2').value.length"), TOKEN_FIELD.length + ",0");
-  // 5c. a cross-site form is refused BEFORE the user is asked (the answer stays unused)
-  setAnswers(["unused"]);
-  await refused("secret_request", { label: "x", target: { type: "page", selector: "#p", tab: evil } }, /form posts to 127\.0\.0\.1 but the page is on localhost/);
-  assert.equal(pending(), 1, "the dialog must not be shown for a refused destination");
-
-  // 6. secret_request -> keychain, then keychain_fill_login uses it
-  setAnswers([SAVE_TOK]);
-  const k1 = j(await ok("keychain_save_login", { server: "localhost", account: "dialog-user" }));
-  assert.deepEqual([k1.ok, k1.target, k1.account, k1.length], [true, "keychain", "dialog-user", SAVE_TOK.length]);
-  assert.match(await ok("keychain_list_logins", { site: "localhost" }), /3 login\(s\)/);
-  await ok("safari_open", { url: URL_OF("/single"), mode: "same_tab", tab });
-  await ok("safari_wait", { selector: "#p", timeoutSeconds: 10, tab });
-  await ok("keychain_fill_login", { tab, account: "dialog-user", submit: true });
-  await ok("safari_wait", { text: "welcome dialog-user", timeoutSeconds: 10, tab });
-  await refused("secret_request", { label: "x", target: { type: "keychain", server: "https://a.com/x", account: "u" } }, /bare host/);
-
-  // 7. secret_request -> env + run_with_secret
-  setAnswers([ENV_TOK]);
-  const e1 = j(await ok("secret_request", { label: "Deploy token", kind: "token", target: { type: "env", envName: "SMOKE_TOKEN" } }));
-  assert.deepEqual(Object.keys(e1).sort(), ["env_name", "expiresInSeconds", "handle", "length", "ok", "reusable", "target", "use"]);
-  assert.ok(!e1.handle.includes(ENV_TOK.slice(0, 8)));
-  await refused("run_with_secret", { handle: e1.handle, env_name: "OTHER", command: "echo hi" }, /mismatched/);
-  const w1 = j(await ok("run_with_secret", { handle: e1.handle, env_name: "SMOKE_TOKEN", command: 'printf %s "$SMOKE_TOKEN" | wc -c; echo "$SMOKE_TOKEN"; echo "$SMOKE_TOKEN" | base64' }));
-  assert.equal(w1.ok, true);
-  assert.equal(Number(w1.output.split("\n")[0]), ENV_TOK.length);
-  assert.match(w1.output, /\[redacted\]/);
-  await refused("run_with_secret", { handle: e1.handle, env_name: "SMOKE_TOKEN", command: "echo again" }, /used-up|unknown/);
-  setAnswers([ENV_TOK]);
-  const e2 = j(await ok("secret_request", { label: "Reusable", target: { type: "env", envName: "SMOKE_TOKEN" }, remember: true }));
-  for (let i = 0; i < 2; i++) assert.equal(j(await ok("run_with_secret", { handle: e2.handle, env_name: "SMOKE_TOKEN", command: "test -n \"$SMOKE_TOKEN\"" })).exitCode, 0);
-  await refused("run_with_secret", { handle: "sh_" + "0".repeat(24), env_name: "SMOKE_TOKEN", command: "true" }, /unknown/);
-  await refused("secret_request", { label: "x", target: { type: "env", envName: "PATH" } }, /changes how programs start/);
-
-  // 8. secret_request -> file
-  const out = join(dir, "tok.txt");
-  setAnswers([FILE_TOK]);
-  const f1 = j(await ok("secret_request", { label: "File token", target: { type: "file", path: out } }));
-  assert.deepEqual([f1.ok, f1.length, f1.mode], [true, FILE_TOK.length, "600"]);
-  assert.equal(readFileSync(out, "utf8"), FILE_TOK + "\n");
-  assert.equal((statSync(out).mode & 0o777).toString(8), "600");
-  setAnswers(["unused"]);
-  await refused("secret_request", { label: "x", target: { type: "file", path: out } }, /already exists/);
-  await refused("secret_request", { label: "x", target: { type: "file", path: join(here, "../notes-secret.txt") } }, /not gitignored/);
-  assert.equal(pending(), 1);
-  const ign = join(here, "../shots/kc-e2e-secret.txt");
-  setAnswers([FILE_TOK]);
-  await ok("secret_request", { label: "gitignored", target: { type: "file", path: ign, overwrite: true } });
-  rmSync(ign, { force: true });
-
-  // 9. cancel and timeout: a status, no handle, no error text
-  setAnswers([{ cancel: true }, { timeout: true }, ""]);
-  assert.deepEqual(j(await ok("secret_request", { label: "c", target: { type: "env", envName: "X_TOK" } })), { ok: false, target: "env", status: "cancelled" });
-  assert.deepEqual(j(await ok("secret_request", { label: "t", target: { type: "env", envName: "X_TOK" } })), { ok: false, target: "env", status: "timed_out" });
-  assert.deepEqual(j(await ok("secret_request", { label: "e", target: { type: "env", envName: "X_TOK" } })), { ok: false, target: "env", status: "empty" });
-  assert.deepEqual(j(await ok("secret_request", { label: "none left", target: { type: "env", envName: "X_TOK" } })), { ok: false, target: "env", status: "failed" });
+  // secret_request and run_with_secret are answered on the phone: tested in master-agent (the hub) and test/secrets.test.mjs
 
   // 10. nothing secret anywhere the model, a log or ps could see
   const { samples, hits } = ps.stop();

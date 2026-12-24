@@ -9,6 +9,7 @@ const searchList = async () => [...(await runSecurity(["list-keychains", "-d", "
 
 /** Creates an unlocked, empty keychain in a temp dir. create-keychain adds it to the user's search list, so the list is put back at once and verified again on cleanup. */
 export async function throwawayKeychain() {
+  if (process.env.SAFARI_MCP_REAL_KEYCHAIN !== "1") throw new Error("the real /usr/bin/security can put a question on the screen: set SAFARI_MCP_REAL_KEYCHAIN=1 to run it");
   const dir = mkdtempSync(join(tmpdir(), "smcp-kc-"));
   const path = join(dir, "throwaway.keychain-db");
   const before = await searchList();

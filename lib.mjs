@@ -519,66 +519,6 @@ export function parseKeychainDump(text) {
   return items.filter((i) => i.server && i.account).map((i) => ({ server: i.server, host: hostOf(i.server), account: i.account, protocol: i.protocol || null, label: i.label || null }));
 }
 
-/** In-memory holder for secrets that must never reach the model: opaque handle -> value, bound to one purpose and name, expiring, limited uses. */
-export class SecretStore {
-  constructor({ now = Date.now, ttlMs = 300000, maxTtlMs = 900000, random = (n) => Array.from({ length: n }, () => Math.floor(Math.random() * 256)) } = {}) {
-    Object.assign(this, { now, ttlMs, maxTtlMs, random });
-    this.map = new Map();
-  }
-  put({ value, purpose, bind, uses = 1, ttlMs }) {
-    this.purge();
-    const handle = "sh_" + Buffer.from(this.random(12)).toString("hex");
-    this.map.set(handle, { value, purpose, bind, uses, expires: this.now() + Math.min(ttlMs || this.ttlMs, this.maxTtlMs) });
-    return handle;
-  }
-  /** Returns the value for the right purpose and binding, or throws one generic error (unknown, expired, used up and mismatched look the same). */
-  use(handle, purpose, bind) {
-    this.purge();
-    const e = this.map.get(String(handle));
-    if (!e || e.purpose !== purpose || e.bind !== bind) throw new Error("unknown, expired, used-up or mismatched secret handle");
-    if (--e.uses <= 0) this.map.delete(String(handle));
-    return e.value;
-  }
-  purge() { for (const [h, e] of this.map) if (e.expires <= this.now()) this.map.delete(h); }
-  get size() { this.purge(); return this.map.size; }
-}
-
-/** Text shown in the native secret dialog. destination is built by the server, never by the model; the model's words are shown apart and capped. */
-export function dialogText({ label, prompt, destination }) {
-  const clean = (s, n) => String(s ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, n);
-  const lines = ["Destination: " + clean(destination, 300), "", "Requested: " + clean(label, 120)];
-  if (prompt) lines.push(clean(prompt, 300));
-  lines.push("", "What you type goes straight there. The assistant never sees it.");
-  return lines.join("\n");
-}
-/** Output of the dialog script: "OK<newline>value" | "CANCEL" | "TIMEOUT". */
-export function parseDialogOutput(out) {
-  out = String(out).replace(/\n$/, "");
-  if (out === "CANCEL") return { status: "cancelled" };
-  if (out === "TIMEOUT") return { status: "timed_out" };
-  if (out.startsWith("OK\n")) { const v = out.slice(3); return v ? { status: "ok", value: v } : { status: "empty" }; }
-  return { status: "failed" };
-}
-export const DIALOG_SCRIPT = [
-  "on run argv",
-  "  try",
-  '    set r to display dialog (item 1 of argv) default answer "" with hidden answer with title (item 2 of argv) buttons {"Cancel", "OK"} default button "OK" cancel button "Cancel" giving up after ((item 3 of argv) as integer) with icon caution',
-  '    if gave up of r then return "TIMEOUT"',
-  '    return "OK" & linefeed & (text returned of r)',
-  "  on error number -128",
-  '    return "CANCEL"',
-  "  end try",
-  "end run",
-].join("\n");
-
-const ENV_DENY = /^(PATH|HOME|SHELL|USER|LOGNAME|IFS|PWD|OLDPWD|TMPDIR|NODE_OPTIONS|NODE_PATH|BASH_ENV|ENV|ZDOTDIR|PS4|PROMPT_COMMAND|(DYLD|LD)_.*)$/;
-/** Name of the environment variable a secret may be exposed as; null when fine. */
-export function envNameProblem(name) {
-  if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(String(name))) return "env_name must look like MY_TOKEN (letters, digits, underscore)";
-  if (ENV_DENY.test(name)) return name + " is a variable that changes how programs start; pick another name";
-  return null;
-}
-
 // ---- page side: finding the login fields. Runs in the page (plain ES); never reads or returns a password input's value. ----
 /** Statements that define uf (username field), pw (password field), form, formAction and step for the visible login form. */
 export const LOGIN_FIELDS_JS = String.raw`
@@ -627,21 +567,4 @@ export function loginFillJs({ host, protocol, step, formAction, user, password, 
     "if(!done.length)throw new Error('no field was filled');" +
     (submit ? SUBMIT_JS : "") +
     "X=null;return {filled:done,submitted:sub}";
-}
-/** Field for secret_request page targets: probe (no values) and fill. */
-export function fieldProbeJs({ selector, text, nth }) {
-  return "var e=H.find({selector:" + JSON.stringify(selector || null) + ",text:" + JSON.stringify(text || null) + ",nth:" + ((nth | 0) || 1) + "});if(!e)throw new Error('No matching visible field');e=H.fieldFor(e);" +
-    "if(/^(file|checkbox|radio|button|submit|hidden)$/.test(e.getAttribute('type')||''))throw new Error('that is not a text field');" +
-    "var f=e.form,a=null;if(f){try{a=new URL(f.getAttribute('action')||'',document.baseURI).href}catch(x){a='invalid:'}}" +
-    "var t=(e.getAttribute('type')||e.tagName.toLowerCase());var nm=e.getAttribute('aria-label')||e.placeholder||e.name||e.id||'';" +
-    "return {href:location.href,formAction:a,field:t+(nm?' \"'+String(nm).slice(0,60)+'\"':'')}";
-}
-export function fieldFillJs({ selector, text, nth, host, protocol, formAction, value, submit }) {
-  return "var e=H.find({selector:" + JSON.stringify(selector || null) + ",text:" + JSON.stringify(text || null) + ",nth:" + ((nth | 0) || 1) + "});if(!e)throw new Error('No matching visible field');e=H.fieldFor(e);" +
-    "var V=" + asciiJs(value) + ";" +
-    "if(location.hostname.toLowerCase()!==" + JSON.stringify(host) + "||location.protocol!==" + JSON.stringify(protocol) + ")throw new Error('the page changed (now '+location.hostname+'); nothing was filled');" +
-    "var f=e.form,a=null;if(f){try{a=new URL(f.getAttribute('action')||'',document.baseURI).href}catch(x){a='invalid:'}}" +
-    "if(String(a)!==" + JSON.stringify(String(formAction)) + ")throw new Error('the form changed; nothing was filled');" +
-    "H.setValue(e,V);if((e.isContentEditable?e.innerText:e.value).length!==V.length)throw new Error('the page did not keep the value');V=null;" +
-    "var form=f,last=e,sub=null;" + (submit ? SUBMIT_JS : "") + "return {submitted:sub}";
 }

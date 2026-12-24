@@ -7,13 +7,16 @@ import { addLogin, readPassword, listLogins, runSecurity, deleteLogin } from "..
 import { asciiJs, appleScriptString, redact } from "../lib.mjs";
 import { throwawayKeychain, psSampler } from "./fixture.mjs";
 
-// Real /usr/bin/security against a throwaway keychain file. Nothing here reads or writes the user's keychains.
+// The tests named real() run /usr/bin/security against a throwaway keychain file, never the user's keychains. They can still put a question of
+// macOS on the screen, so they run only when asked for: SAFARI_MCP_REAL_KEYCHAIN=1 npm test
+const REAL = process.env.SAFARI_MCP_REAL_KEYCHAIN === "1";
+const real = (name, fn) => test(name, { skip: !REAL && "needs SAFARI_MCP_REAL_KEYCHAIN=1" }, fn);
 const TRICKY = ["p\"w\\d $x é", "deadbeef", "a b'c", "日本語パス", "back\\slash\\134", "</script><b>", "emoji-😀-end", "%41&=+/", "tab\there", "x".repeat(300)];
 let kc;
-before(async () => { kc = await throwawayKeychain(); });
-after(async () => { await kc.cleanup(); });
+before(async () => { if (REAL) kc = await throwawayKeychain(); });
+after(async () => { await kc?.cleanup(); });
 
-test("add -> list -> read round-trips awkward passwords; the secret is never in any argv", async () => {
+real("add -> list -> read round-trips awkward passwords; the secret is never in any argv", async () => {
   const canary = randomBytes(12).toString("hex") + "Zq9";
   const all = [canary, ...TRICKY];
   const seen = [];
@@ -37,7 +40,7 @@ test("add -> list -> read round-trips awkward passwords; the secret is never in 
   assert.ok(samples > 0);
 });
 
-test("production items get an empty trusted-app list, so the first read asks the user (Allow / Always Allow)", async () => {
+real("production items get an empty trusted-app list, so the first read asks the user (Allow / Always Allow)", async () => {
   await addLogin({ server: "acl.example", account: "u", password: "pw-acl", keychain: kc.path }); // trustSecurity false
   const dump = (await runSecurity(["dump-keychain", "-a", kc.path])).stdout;
   const block = dump.split("keychain:").find((b) => b.includes("acl.example")) || "";
@@ -47,18 +50,31 @@ test("production items get an empty trusted-app list, so the first read asks the
   await deleteLogin({ server: "acl.example", account: "u", keychain: kc.path });
 });
 
-test("a hung read (macOS approval prompt open) becomes status waiting at the timeout, and the child is killed", async () => {
-  let child;
+test("a read waiting on the Keychain question becomes status waiting at the timeout: the child is left alone, and not started twice", async () => {
+  const started = [];
+  const spawnFn = () => { started.push(spawn("/bin/sleep", ["30"], { stdio: ["pipe", "pipe", "pipe"] })); return started.at(-1); };
+  const read = () => readPassword({ server: "x", account: "y", timeoutMs: 300, run: (args, o) => runSecurity(args, { ...o, spawnFn }) });
   const t0 = Date.now();
-  const r = await readPassword({ server: "x", account: "y", timeoutMs: 300, run: (args, o) => runSecurity(args, { ...o, spawnFn: () => (child = spawn("/bin/sleep", ["30"])) }) });
-  assert.equal(r.status, "waiting");
+  assert.equal((await read()).status, "waiting");
   assert.ok(Date.now() - t0 < 3000);
-  await new Promise((r2) => setTimeout(r2, 100));
-  assert.ok(child.killed || child.exitCode !== null || child.signalCode, "the pending process must not be left running");
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(!started[0].killed && started[0].exitCode === null && started[0].signalCode === null, "a security process that may be asking must not be killed");
+  assert.equal((await read()).status, "waiting");
+  assert.equal(started.length, 1, "a second question must not be put on the screen");
+  // once it has ended by itself, the next call reads afresh
+  const ended = new Promise((r) => started[0].on("close", r));
+  started[0].kill(); // the test's own sleep
+  await ended;
+  assert.equal((await read()).status, "waiting");
+  assert.equal(started.length, 2);
+  started[1].kill();
 });
 
-test("not found / denied / locked are mapped, and an unknown error never carries the password line", async () => {
+real("an item that is not there is notfound", async () => {
   assert.equal((await readPassword({ server: "nothere.example", account: "nobody", keychain: kc.path })).status, "notfound");
+});
+
+test("denied / locked are mapped, and an unknown error never carries the password line", async () => {
   const fake = (code, stderr) => async () => ({ code, stdout: "", stderr, timedOut: false });
   assert.equal((await readPassword({ server: "a", account: "b", run: fake(51, "security: SecKeychainItemCopyContent: User canceled the operation.") })).status, "denied");
   assert.equal((await readPassword({ server: "a", account: "b", run: fake(36, "security: User interaction is not allowed.") })).status, "locked");
@@ -68,7 +84,8 @@ test("not found / denied / locked are mapped, and an unknown error never carries
 });
 
 test("addLogin: failures are redacted, and a line break is refused before anything is sent", async () => {
-  await assert.rejects(addLogin({ server: "a.com", account: "u", password: "two\nlines", keychain: kc.path, trustSecurity: true }), (e) => { assert.ok(!e.message.includes("two")); return /line break/.test(e.message); });
+  const never = () => assert.fail("nothing is to be run");
+  await assert.rejects(addLogin({ server: "a.com", account: "u", password: "two\nlines", run: never }), (e) => { assert.ok(!e.message.includes("two")); return /line break/.test(e.message); });
   const echo = async () => ({ code: 1, stdout: "security: failed on command with S3CRET-PW inside", stderr: "", timedOut: false });
   await assert.rejects(addLogin({ server: "a.com", account: "u", password: "S3CRET-PW", run: echo }), (e) => !e.message.includes("S3CRET-PW"));
 });

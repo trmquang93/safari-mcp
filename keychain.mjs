@@ -7,18 +7,35 @@ export const SECURITY = "/usr/bin/security";
 // Test mode only: a wrapper script that can hold a read open, to exercise the "waiting for Keychain approval" path without a real prompt.
 const securityBin = () => (process.env.SAFARI_MCP_TEST_MODE === "1" && process.env.SAFARI_MCP_TEST_SECURITY) || SECURITY;
 
-/** Runs security; resolves {code, stdout, stderr, timedOut} and never rejects. A hung run (an open Keychain approval prompt) is killed at timeoutMs. */
+// runs that were left waiting on a question of macOS, by their arguments
+const left = new Set();
+
+/**
+ * Runs security; resolves {code, stdout, stderr, timedOut} and never rejects. A run that takes longer than timeoutMs (a Keychain question
+ * open on the screen) is NEVER killed: cutting it off takes down securityd, which locks the Keychain. We stop waiting and it ends by
+ * itself; while it is there the same run is not started again, so no second question is put on the screen.
+ */
 export function runSecurity(args, { input, timeoutMs = 20000, spawnFn = spawn } = {}) {
+  const key = input === undefined ? JSON.stringify(args) : null;
+  if (left.has(key)) return Promise.resolve({ code: null, stdout: "", stderr: "", timedOut: true });
   return new Promise((resolve) => {
-    let stdout = "", stderr = "", timedOut = false, done = false, timer;
-    const finish = (code) => { if (done) return; done = true; clearTimeout(timer); resolve({ code, stdout, stderr, timedOut }); };
+    let stdout = "", stderr = "", done = false, timer;
+    const finish = (code, timedOut = false) => { if (done) return; done = true; clearTimeout(timer); resolve({ code, stdout, stderr, timedOut }); };
     let p;
-    try { p = spawnFn(securityBin(), args, { stdio: ["pipe", "pipe", "pipe"] }); } catch (e) { return finish(-1); }
-    timer = setTimeout(() => { timedOut = true; try { p.kill("SIGKILL"); } catch {} finish(null); }, timeoutMs);
+    // detached: whatever ends this server does not end it
+    try { p = spawnFn(securityBin(), args, { stdio: ["pipe", "pipe", "pipe"], detached: true }); } catch (e) { return finish(-1); }
+    timer = setTimeout(() => {
+      if (key) left.add(key);
+      // what it says from here on may hold the password: read and dropped
+      for (const s of [p.stdout, p.stderr]) { s.removeAllListeners("data"); s.resume(); }
+      for (const s of [p, p.stdin, p.stdout, p.stderr]) s.unref?.();
+      finish(null, true);
+      stdout = stderr = "";
+    }, timeoutMs);
     p.stdout.on("data", (d) => (stdout += d));
     p.stderr.on("data", (d) => (stderr += d));
-    p.on("error", () => finish(-1));
-    p.on("close", (code) => finish(code));
+    p.on("error", () => { left.delete(key); finish(-1); });
+    p.on("close", (code) => { left.delete(key); finish(code); });
     p.stdin.on("error", () => {});
     p.stdin.end(input ?? "");
   });
@@ -36,7 +53,7 @@ export async function listLogins({ keychain, run = runSecurity } = {}) {
 const firstLine = (s) => String(s).split("\n").map((l) => l.trim()).filter((l) => l && !/^password:/.test(l))[0] || "no details";
 
 /**
- * Reads one password. Statuses: ok{password} | waiting (macOS is asking the user to approve; killed at timeoutMs) | denied | notfound | locked | error{message}.
+ * Reads one password. Statuses: ok{password} | waiting (macOS is asking the user to approve; we stop waiting at timeoutMs, the question stays) | denied | notfound | locked | error{message}.
  * Everything else the tool prints is metadata or an error text without the password line.
  */
 export async function readPassword({ server, account, keychain, timeoutMs = 60000, run = runSecurity }) {

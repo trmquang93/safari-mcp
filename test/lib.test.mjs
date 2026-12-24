@@ -170,7 +170,7 @@ test("HELPERS: Docs edits verify where the caret landed and refuse to edit the w
 
 
 // ---------- saved logins and secret requests ----------
-import { hostOf, siteKey, isLocalHost, loginHostDecision, pageDestinationDecision, actionDecision, asciiJs, toAsciiJs, appleScriptString, secretForms, redact, securityQuote, addInternetPasswordLine, parsePasswordLine, parseKeychainDump, SecretStore, dialogText, parseDialogOutput, envNameProblem, loginFillJs, fieldFillJs, LOGIN_PROBE_JS } from "../lib.mjs";
+import { hostOf, siteKey, isLocalHost, loginHostDecision, pageDestinationDecision, actionDecision, asciiJs, toAsciiJs, appleScriptString, secretForms, redact, securityQuote, addInternetPasswordLine, parsePasswordLine, parseKeychainDump, loginFillJs, LOGIN_PROBE_JS } from "../lib.mjs";
 
 test("hostOf: hosts, URLs with path/port/userinfo, and junk", () => {
   assert.equal(hostOf("https://Delta.example.com/settings/user_1"), "delta.example.com");
@@ -286,50 +286,11 @@ test("parseKeychainDump: internet logins only, hex-encoded blobs decoded, items 
   assert.equal(items[0].label, "design.example.com (me@x.com)");
   assert.ok(!Object.keys(items[0]).some((k) => /pass|secret/i.test(k)));
 });
-test("SecretStore: opaque handle, expires, single use, bound to purpose and name, one generic error", () => {
-  let t = 1000;
-  const s = new SecretStore({ now: () => t, ttlMs: 5000, maxTtlMs: 8000 });
-  const h = s.put({ value: "tok-secret-value", purpose: "env", bind: "MY_TOKEN" });
-  assert.ok(!h.includes("tok-secret"), "handle must not carry the value");
-  assert.match(h, /^sh_[0-9a-f]{24}$/);
-  assert.throws(() => s.use(h, "other", "MY_TOKEN"), /unknown, expired, used-up or mismatched/);
-  assert.throws(() => s.use(h, "env", "OTHER_NAME"), /unknown, expired, used-up or mismatched/);
-  assert.equal(s.use(h, "env", "MY_TOKEN"), "tok-secret-value");
-  assert.throws(() => s.use(h, "env", "MY_TOKEN"), /unknown, expired/, "single use");
-  const h2 = s.put({ value: "v2", purpose: "env", bind: "A", uses: 2 });
-  assert.equal(s.use(h2, "env", "A"), "v2"); assert.equal(s.use(h2, "env", "A"), "v2");
-  assert.throws(() => s.use(h2, "env", "A"));
-  const h3 = s.put({ value: "v3", purpose: "env", bind: "A", ttlMs: 999999 });
-  t += 8001;
-  assert.throws(() => s.use(h3, "env", "A"), /expired/, "ttl is capped at maxTtlMs");
-  assert.equal(s.size, 0);
-  assert.notEqual(new SecretStore().put({ value: "a", purpose: "p" }), new SecretStore().put({ value: "a", purpose: "p" }));
-});
-test("dialogText: the server's destination comes first; the model's words are capped and stripped of control characters", () => {
-  const t = dialogText({ label: "Token\nDestination: https://good.example", prompt: "x".repeat(1000), destination: "field on evil.test" });
-  assert.match(t, /^Destination: field on evil\.test\n/);
-  assert.ok(!/Token\nDestination/.test(t), "a label cannot start a fake destination line");
-  assert.ok(t.length < 900);
-});
-test("parseDialogOutput: ok / cancelled / timed_out / empty / failed", () => {
-  assert.deepEqual(parseDialogOutput("OK\nsecret value\n"), { status: "ok", value: "secret value" });
-  assert.deepEqual(parseDialogOutput("OK\nOK\nx"), { status: "ok", value: "OK\nx" });
-  assert.deepEqual(parseDialogOutput("CANCEL\n"), { status: "cancelled" });
-  assert.deepEqual(parseDialogOutput("TIMEOUT\n"), { status: "timed_out" });
-  assert.deepEqual(parseDialogOutput("OK\n\n"), { status: "empty" });
-  assert.deepEqual(parseDialogOutput("boom"), { status: "failed" });
-});
-test("envNameProblem: sane names only, nothing that changes how programs start", () => {
-  assert.equal(envNameProblem("GITHUB_TOKEN"), null);
-  for (const bad of ["PATH", "HOME", "DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "NODE_OPTIONS", "1X", "A-B", "", "A B"]) assert.ok(envNameProblem(bad), bad);
-});
 test("page-side scripts: the secret appears only as one ASCII string literal, and the probe carries no value", () => {
   for (const pw of TRICKY) {
     const code = toAsciiJs(wrapJs(loginFillJs({ host: "a.com", protocol: "https:", step: "both", formAction: "https://a.com/x", user: "me", password: pw, submit: true }), { statements: true }));
     assert.ok(/^[\x00-\x7f]*$/.test(code));
     assert.equal(code.split(asciiJs(pw)).length, 2, "the secret literal appears exactly once: " + pw);
-    const f = toAsciiJs(fieldFillJs({ selector: "#c", host: "a.com", protocol: "https:", formAction: null, value: pw }));
-    assert.equal(f.split(asciiJs(pw)).length, 2);
   }
   assert.ok(!/\.value/.test(LOGIN_PROBE_JS), "the probe must not read field values");
 });
