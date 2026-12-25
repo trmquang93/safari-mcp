@@ -568,3 +568,39 @@ export function loginFillJs({ host, protocol, step, formAction, user, password, 
     (submit ? SUBMIT_JS : "") +
     "X=null;return {filled:done,submitted:sub}";
 }
+
+// ---------- focus: nothing may raise Safari or take the keyboard while the user is at the Mac ----------
+/** Seconds without keyboard/mouse input before the user counts as away. */
+export const USER_AWAY_SECONDS = 300;
+/** null when `what` may go ahead; otherwise the refusal. An unknown idle time (not a number) counts as active. */
+export function focusRefusal(what, idleSeconds, route) {
+  if (idleSeconds >= USER_AWAY_SECONDS) return null;
+  const seen = Number.isFinite(idleSeconds) ? `touched the keyboard/mouse ${Math.round(idleSeconds)}s ago` : "may be at the Mac (idle time unreadable)";
+  return `Refused: ${what} would take the screen or keyboard, and the user ${seen} (allowed only after ${USER_AWAY_SECONDS}s without input). Do not work around it with osascript activate, open -a or bring_to_front. Background route: ${route}`;
+}
+
+/**
+ * The presses for a background keystroke, in cua-driver's names; null when it cannot be sent that way: punctuation and non-ASCII, and
+ * command/control shortcuts (those can go through Safari's menus, which act on whatever window has Safari's focus).
+ */
+export function backgroundPresses(key, modifiers, repeat) {
+  if (modifiers.includes("command") || modifiers.includes("control")) return null;
+  const mods = [...modifiers];
+  const name = String(key).toLowerCase();
+  const named = KEY_CODES[name] !== undefined;
+  if (!named && !/^[a-z0-9]+$/i.test(key)) return null;
+  const one = named ? [{ key: ({ enter: "return", esc: "escape", backspace: "delete" })[name] || name, modifiers: mods }]
+    : [...key].map((c) => ({ key: c.toLowerCase(), modifiers: /[A-Z]/.test(c) && !mods.includes("shift") ? [...mods, "shift"] : mods }));
+  const n = Math.max(1, Math.min(50, repeat | 0));
+  return Array.from({ length: n }, () => one).flat();
+}
+
+// ---------- steps only the user can do ----------
+/** Page-side: whether the page shows a field for a password, a one-time code or a username. */
+export const USER_STEP_JS =
+  "return [].some.call(document.querySelectorAll('input[type=password],input[autocomplete~=one-time-code],input[autocomplete~=username]')," +
+  "function(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0&&!e.disabled&&getComputedStyle(e).visibility!=='hidden'})";
+/** What an agent is told when the user may have to act in the page. */
+export const USER_STEP_NOTE =
+  "If only the user can do this step (sign-in, password, 2FA, captcha): call safari_window action=show, then TELL them to do it in the Safari window " +
+  "with that title (clicking Safari in the Dock brings it up), and call safari_window action=done once they say it is done.";

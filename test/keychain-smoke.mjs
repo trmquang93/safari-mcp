@@ -87,7 +87,7 @@ writeFileSync(fakeSecurity, "#!/bin/sh\nif [ \"$1\" = find-internet-password ] &
 const ALL = [];
 const errLog = { text: "" };
 const connect = async (extraEnv) => {
-  const transport = new StdioClientTransport({ command: "node", args: [join(here, "../server.mjs")], env: { ...process.env, SAFARI_MCP_KEYCHAIN: kc.path, SAFARI_MCP_AGENT_FILE: join(dir, "agent-window"), ...extraEnv }, stderr: "pipe" });
+  const transport = new StdioClientTransport({ command: "node", args: [join(here, "../server.mjs")], env: { ...process.env, SAFARI_MCP_KEYCHAIN: kc.path, SAFARI_MCP_AGENT_FILE: join(dir, "agent-window"), SAFARI_MCP_PASSWORD_SUBMIT: "allow", ...extraEnv }, stderr: "pipe" });
   const c = new Client({ name: "kc-smoke", version: "0" });
   await c.connect(transport);
   transport.stderr?.on("data", (d) => (errLog.text += d));

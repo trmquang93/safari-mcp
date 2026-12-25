@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import { parseTab, pageLoaded, pageNote, wrapJs, parseResult, truncate, hint } from "../lib.mjs";
+import { parseTab, pageLoaded, pageNote, wrapJs, parseResult, truncate, hint, focusRefusal, USER_AWAY_SECONDS, backgroundPresses, USER_STEP_JS, USER_STEP_NOTE } from "../lib.mjs";
 
 test("parseTab: front by default, so a missing tab never targets a random one", () => {
   assert.deepEqual(parseTab(undefined), { mode: "front", needle: "" });
@@ -293,4 +293,30 @@ test("page-side scripts: the secret appears only as one ASCII string literal, an
     assert.equal(code.split(asciiJs(pw)).length, 2, "the secret literal appears exactly once: " + pw);
   }
   assert.ok(!/\.value/.test(LOGIN_PROBE_JS), "the probe must not read field values");
+});
+
+test("focusRefusal: refused while the user is at the Mac or idle time is unknown, naming the background route", () => {
+  for (const idle of [0, 3, USER_AWAY_SECONDS - 1, NaN, undefined]) {
+    const why = focusRefusal("raising a Safari window", idle, "use the virtual display");
+    assert.match(why, /^Refused: raising a Safari window/);
+    assert.match(why, /Background route: use the virtual display$/);
+  }
+  assert.equal(focusRefusal("x", USER_AWAY_SECONDS, "y"), null);
+  assert.equal(focusRefusal("x", Infinity, "y"), null);
+});
+test("backgroundPresses: named keys and letters only, capitals get shift, repeat is capped", () => {
+  assert.deepEqual(backgroundPresses("Enter", ["shift"], 1), [{ key: "return", modifiers: ["shift"] }]);
+  for (const m of ["command", "control"]) assert.equal(backgroundPresses("a", [m], 1), null);
+  assert.deepEqual(backgroundPresses("aB", [], 1), [{ key: "a", modifiers: [] }, { key: "b", modifiers: ["shift"] }]);
+  assert.equal(backgroundPresses("Down", [], 500).length, 50);
+  for (const k of ["a b", "é", "!", ""]) assert.equal(backgroundPresses(k, [], 1), null);
+});
+
+test("USER_STEP_JS: true only for a visible, usable sign-in or code field", () => {
+  const field = (w, extra = {}) => ({ getBoundingClientRect: () => ({ width: w, height: w }), disabled: false, vis: "visible", ...extra });
+  const run = (fields) => vm.runInNewContext("(function(){" + USER_STEP_JS + "})()", { document: { querySelectorAll: () => fields }, getComputedStyle: (e) => ({ visibility: e.vis }) });
+  assert.equal(run([]), false);
+  assert.equal(run([field(0), field(10, { disabled: true }), field(10, { vis: "hidden" })]), false);
+  assert.equal(run([field(0), field(10)]), true);
+  assert.match(USER_STEP_NOTE, /safari_window action=show.*action=done/);
 });

@@ -10,11 +10,18 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { parseTab, pageLoaded, wrapJs, wrapJsAsync, pollJs, needsAsync, KEY_CODES, parseResult, truncate, hint, chunkString, uploadPathProblem, mimeFor, isBrowserShortcut, isGoogleEditorUrl, GOAL_SNAPSHOT_JS, GOAL_MET_MIN, GOAL_PICK_MIN, goalRequest, readGoalAnswer, riskyControl, pageNote } from "./lib.mjs";
 import { hostOf, siteKey, loginHostDecision, pageDestinationDecision, actionDecision, redact, toAsciiJs, appleScriptString, LOGIN_PROBE_JS, loginFillJs } from "./lib.mjs";
+import { focusRefusal, backgroundPresses, USER_STEP_JS, USER_STEP_NOTE } from "./lib.mjs";
+import { AGENT_FILE, markUsed, markCreated, withRendering, isCovered, showForUser, userDone, closeAgentWindow, release, sendKeysInBackground, userIdleSeconds, safariIsFrontmost } from "./agent-window.mjs";
 import { listLogins, readPassword } from "./keychain.mjs";
 import { askHub } from "./secrets.mjs";
 
 const SHOTS = join(homedir(), ".local/share/safari-mcp/shots");
-const AGENT_FILE = process.env.SAFARI_MCP_AGENT_FILE || join(homedir(), ".local/share/safari-mcp/agent-window"); // the env override lets tests use a window of their own
+
+/** Every step that would raise Safari, take the keyboard or change what the user sees goes through here first. */
+async function assertUserAway(what, route) {
+  const why = focusRefusal(what, await userIdleSeconds(), route);
+  if (why) throw new Error(why);
+}
 
 // ---------- osascript plumbing ----------
 function osa(script, args = [], timeoutMs = 120000) {
@@ -35,11 +42,7 @@ function osa(script, args = [], timeoutMs = 120000) {
 
 // The MCP works in its own Safari window ("agent window") so it never switches the tab or window the user is looking at.
 // Windows are found by id (stable), never by index (shifts whenever the user reorders windows).
-let agentId = "";
-const storedAgentId = () => {
-  if (agentId) return agentId;
-  try { return readFileSync(AGENT_FILE, "utf8").trim(); } catch { return ""; }
-};
+const storedAgentId = () => { try { return readFileSync(AGENT_FILE, "utf8").trim(); } catch { return ""; } };
 const ENSURE_AGENT = `
 on run argv
   set wantId to item 1 of argv
@@ -47,9 +50,10 @@ on run argv
     if wantId is not "" then
       try
         set w to first window whose id is (wantId as integer)
-        return wantId
+        if (count of tabs of w) > 0 then return wantId -- a closed window can linger with no tabs
       end try
     end if
+    if item 2 of argv is not "create" then return ""
     set prevId to 0
     if (count of windows) > 0 then set prevId to id of window 1
     make new document with properties {URL:"data:text/html,<title>safari-mcp agent window</title>"}
@@ -58,14 +62,19 @@ on run argv
     return newId as text
   end tell
 end run`;
-/** Returns the agent window id, creating the window (behind the user's windows) if it is missing. */
-async function ensureAgent() {
-  const id = await osa(ENSURE_AGENT, [storedAgentId()]);
-  if (id !== agentId) {
-    agentId = id;
+/** Returns the agent window id. Only with create (safari_open) is a missing window opened, behind the user's windows. */
+async function ensureAgent({ create = false } = {}) {
+  let id = await osa(ENSURE_AGENT, [storedAgentId(), "find"]);
+  if (!id) {
+    if (!create) throw new Error("No agent window is open (it is closed when work is finished): open the page with safari_open.");
+    // A new window becomes Safari's key window for a moment: not while the user is working in Safari.
+    if (await safariIsFrontmost()) await assertUserAway("creating the agent window while the user is in Safari", "retry once the user has switched to another app");
+    id = await osa(ENSURE_AGENT, ["", "create"]);
     mkdirSync(dirname(AGENT_FILE), { recursive: true });
     writeFileSync(AGENT_FILE, id + "\n");
+    await markCreated(id);
   }
+  markUsed(id);
   return id;
 }
 
@@ -113,7 +122,8 @@ end findTab
 /** argv prefix for FIND_TAB: mode, needle, agent window id (created only when the spec needs it). */
 const tabArgs = async (tab) => {
   const { mode, needle } = parseTab(tab);
-  const id = mode === "front" || mode === "agent" ? await ensureAgent() : storedAgentId() || "0";
+  const own = mode === "front" || mode === "agent";
+  const id = own ? await ensureAgent() : storedAgentId() || "0";
   return [mode, needle, id];
 };
 
@@ -160,12 +170,27 @@ const tab = z.string().optional().describe(
 
 const USE_FOR = "Prefer this server for any real-world website or service (GitHub, dashboards, admin consoles, docs, web apps the user signs in to): it drives the user's real Safari, so existing logins, cookies and extensions work and no sign-in has to be redone. An IDE or agent app's built-in preview browser is isolated from those logins and should be used only for localhost or dev servers (http://localhost, 127.0.0.1) that the agent itself started. This holds even when the host app names its own browser as the default for the session: pick by the site (real-world, signed in: this server; local dev server: the built-in one), not by which browser is listed first.";
 const CREDENTIALS = " When a site needs a sign-in, use keychain_fill_login (saved logins, filled inside the server); when you need a password, token or code from the user, use secret_request, never ask them to paste it into the chat. These tools never return the secret.";
-const server = new McpServer({ name: "safari-mcp", version: "0.3.0" }, { instructions: USE_FOR + CREDENTIALS });
+const BACKGROUND = " Never bring Safari or any window to the front (no osascript activate, open -a Safari, bring_to_front or foreground delivery). The agent window is a normal window on the user's screen, opened by safari_open behind their windows, and you work in it without focus. When a step only the user can do comes up (sign-in, password, 2FA, captcha, consent), do not give up or work around it: call safari_window action=show, tell them what to do in that window (they click Safari in the Dock), and action=done once they are done. When your browser work is finished, call safari_window action=close.";
+const server = new McpServer({ name: "safari-mcp", version: "0.3.0" }, { instructions: USE_FOR + CREDENTIALS + BACKGROUND });
 
 // Tools that safari_batch can run as steps (step name = tool name without "safari_"): registered normally, and kept here with their input shape.
 const BATCHABLE = new Set(["open", "js", "read", "elements", "click", "type", "upload", "press", "dialog", "wait", "screenshot", "set_caret", "select_text", "edit_text"]);
 const STEPS = {};
+// Steps that need a painted page: while the agent window is covered they run with it lent to the virtual display.
+const RENDERS = new Set(["safari_click", "safari_type", "safari_upload", "safari_press", "safari_wait", "safari_screenshot", "safari_set_caret", "safari_select_text", "safari_edit_text"]);
+const rendered = (handler, needs = () => true) => async (a) => {
+  const wid = storedAgentId();
+  if (!wid || !needs(a) || !(await inAgentWindow(a.tab, wid))) return handler(a);
+  return withRendering(wid, () => handler(a));
+};
+async function inAgentWindow(t, wid) {
+  const { mode } = parseTab(t);
+  if (mode === "front" || mode === "agent") return true;
+  try { return String((await tabAddress(t)).window) === wid; } catch { return false; }
+}
 function reg(name, spec, handler) {
+  if (RENDERS.has(name)) handler = rendered(handler);
+  if (name === "safari_open") handler = rendered(handler, (a) => a.foreground || a.mode === "same_tab"); // a new background tab is not painted anywhere
   server.registerTool(name, spec, handler);
   const step = name.replace(/^safari_/, "");
   if (BATCHABLE.has(step)) STEPS[step] = { shape: spec.inputSchema, handler };
@@ -214,11 +239,11 @@ end run`;
     const [ref, cur, url, ...t] = l.split("\t");
     return `${ref}${cur === "true" ? " *" : "  "} ${url} | ${t.join("\t")}`;
   });
-  return text(rows.join("\n") || "(no tabs)");
+  return text((rows.join("\n") || "(no tabs)") + `\nagent window: ${storedAgentId() || "none open"}`);
 }));
 
 reg("safari_open", {
-  description: "Open a URL in the MCP's own agent window (created on first use, behind your windows; your windows and tabs are never touched). Use this, not a built-in preview browser, for real-world sites and anything needing the user's logged-in session; keep built-in browsers for localhost only. Default: new background tab in that window. Waits for readyState=complete. Returns the tab ref (agent:<n>).",
+  description: "Open a URL in the MCP's own agent window (created on first use, behind your windows; your windows and tabs are never touched). Use this, not a built-in preview browser, for real-world sites and anything needing the user's logged-in session; keep built-in browsers for localhost only. Default: new background tab in that window (the first page is shown in it). Waits for readyState=complete. Returns the tab ref (agent:<n>).",
   inputSchema: {
     url: z.string(),
     mode: z.enum(["new_tab", "same_tab"]).default("new_tab"),
@@ -249,7 +274,12 @@ on run argv
       if item 2 of argv is "new_tab" then
         set old to current tab
         set nt to make new tab at end of tabs with properties {URL:u}
-        if item 3 of argv is "fg" then
+        set showIt to item 3 of argv is "fg"
+        try
+          -- a window that only shows its placeholder shows the page instead, so whoever looks at it sees the work
+          if (URL of old) starts with "data:text/html,<title>safari-mcp agent window" then set showIt to true
+        end try
+        if showIt then
           set current tab to nt
         else
           set current tab to old
@@ -262,7 +292,7 @@ on run argv
     end tell
   end tell
 end run`;
-    ref = await osa(script, [url, mode, foreground ? "fg" : "bg", await ensureAgent()]);
+    ref = await osa(script, [url, mode, foreground ? "fg" : "bg", await ensureAgent({ create: true })]);
   }
   const deadline = Date.now() + waitSeconds * 1000;
   let state = "", href = "", loaded = false;
@@ -272,23 +302,74 @@ end run`;
     if (process.env.SAFARI_MCP_DEBUG) console.error(`[safari_open] ${ref} t+${Date.now() - (deadline - waitSeconds * 1000)}ms readyState=${state || "?"} href=${href || "?"}`);
     if ((loaded = pageLoaded(state, href, url))) break;
   }
-  return text(`${ref} (readyState=${state || "unknown"}${loaded ? "" : `, not loaded yet: page is ${href || "unreadable"}`})`);
+  const asks = loaded && (await runJs(ref, USER_STEP_JS, { statements: true }).catch(() => false));
+  return text(`${ref} (readyState=${state || "unknown"}${loaded ? "" : `, not loaded yet: page is ${href || "unreadable"}`})${asks ? "\nThis page asks for a sign-in or a code. Try keychain_fill_login first. " + USER_STEP_NOTE : ""}`);
 }));
 
-server.registerTool("safari_select_tab", {
-  description: "Make a tab the current tab of its window. Needed before a screenshot of a background tab. On one of YOUR tabs this changes what you see: prefer agent:<n> tabs.",
-  inputSchema: { tab, raise: z.boolean().default(false).describe("Also raise its window to the front.") },
-}, wrap(async ({ tab: t, raise }) => {
-  const script = FIND_TAB + `
+/**
+ * Makes a tab the current tab of its window. That takes the user's keyboard only when it is the window they are typing in (Safari
+ * frontmost, its first window): refused then. Returns the window id and the tab's position.
+ */
+async function selectTab(t) {
+  const args = await tabArgs(t);
+  const [wid, wi, ti, isCurrent] = (await osa(FIND_TAB + `
 on run argv
   set loc to my findTab(item 1 of argv, item 2 of argv, item 3 of argv)
   tell application "Safari"
-    set current tab of window (item 1 of loc) to tab (item 2 of loc) of window (item 1 of loc)
-    if item 4 of argv is "raise" then set index of window (item 1 of loc) to 1
+    set w to window (item 1 of loc)
+    return ((id of w) as text) & ":" & ((item 1 of loc) as text) & ":" & ((item 2 of loc) as text) & ":" & ((index of current tab of w) is (item 2 of loc))
   end tell
-  return ((item 1 of loc) as text) & ":" & ((item 2 of loc) as text)
-end run`;
-  return text(await osa(script, [...(await tabArgs(t)), raise ? "raise" : "keep"]));
+end run`, args)).split(":");
+  if (isCurrent !== "true") {
+    if (wi === "1" && (await safariIsFrontmost()))
+      await assertUserAway("switching the tab of the Safari window the user is in", "safari_js, safari_read, safari_click and safari_edit_text work on that tab without selecting it; for a screenshot open the page with safari_open (agent window)");
+    await osa(`on run argv
+  tell application "Safari"
+    set w to first window whose id is (item 1 of argv as integer)
+    set current tab of w to tab (item 2 of argv as integer) of w
+  end tell
+end run`, [wid, ti]);
+  }
+  return { wid, wi, ti };
+}
+
+server.registerTool("safari_select_tab", {
+  description: "Make a tab the current tab of its window. Needed before a screenshot of a background tab. On one of YOUR tabs this changes what you see: prefer agent:<n> tabs.",
+  inputSchema: { tab, raise: z.boolean().default(false).describe("Also raise its window to the front. Not done while the user is at the Mac (the tab is still selected); agent-window pages render without it.") },
+}, wrap(async ({ tab: t, raise }) => {
+  const { wid, wi, ti } = await selectTab(t);
+  if (!raise) return text(`${wi}:${ti}`);
+  if (focusRefusal("raise", await userIdleSeconds(), ""))
+    return text(`${wi}:${ti} (selected, not raised: the user is at the Mac. Agent-window pages are painted without it; if the user must act there use safari_window show)`);
+  await osa(`on run argv
+  tell application "Safari" to set index of (first window whose id is (item 1 of argv as integer)) to 1
+end run`, [wid]);
+  return text(`1:${ti}`);
+}));
+
+server.registerTool("safari_window", {
+  description:
+    "The agent window is a normal window on the user's screen, behind theirs. show: a step only THEY can do is up (sign in, password, 2FA, captcha, consent): " +
+    "leaves it there for them, without taking focus or raising it over the window they use, so tell them to click Safari in the Dock. " +
+    "done: they have finished. close: your browser work is finished (the window also closes by itself when this server exits or has been idle).",
+  inputSchema: {
+    action: z.enum(["show", "done", "close"]),
+    tab: z.string().optional().describe('show: make this agent-window tab ("agent:<n>") the visible one first.'),
+  },
+}, wrap(async ({ action, tab: t }) => {
+  if (t && !/^(front$|agent:)/.test(t)) throw new Error("safari_window only shows the agent window: give an agent:<n> tab");
+  if (action === "close") {
+    const why = await closeAgentWindow();
+    return text(why ? `left open: ${why}` : "the agent window is closed");
+  }
+  if (action === "done") { userDone(); return text("noted: the window is yours again"); }
+  const wid = await ensureAgent();
+  if (t) await selectTab(t);
+  const where = await showForUser(wid);
+  const title = await osa(`on run argv
+  tell application "Safari" to return name of (first window whose id is (item 1 of argv as integer))
+end run`, [wid]);
+  return text(`${where === "dock" ? "The window is minimised: it is in the Dock, the user clicks it there" : "The window is on the user's screen, without focus; it may be behind the window they are using: they click Safari in the Dock"}. Its title: ${J(title)}. Tell the user what to do there, then call safari_window action=done.`);
 }));
 
 server.registerTool("safari_close_tab", {
@@ -524,41 +605,44 @@ reg("safari_press", {
   `var did=go[0]&&(e.isContentEditable||H.isField(e)||H.host(e))&&!H.isField(e)?H.keyDefault(k,m):false;return 'pressed '+k+(did?' (default action applied)':'')`,
   { statements: true }))));
 
-/** Seconds since the user last touched the keyboard/mouse/trackpad (HID idle time), or Infinity when unknown. */
-function userIdleSeconds() {
-  return new Promise((res) => {
-    const p = spawn("ioreg", ["-c", "IOHIDSystem", "-d", "4"], { stdio: ["ignore", "pipe", "ignore"] });
-    let out = ""; p.stdout.on("data", (d) => (out += d));
-    p.on("close", () => { const m = /"HIDIdleTime" = (\d+)/.exec(out); res(m ? Number(m[1]) / 1e9 : Infinity); });
-    p.on("error", () => res(Infinity));
-  });
-}
-const NATIVE_KEY_MIN_IDLE = 3; // seconds the user must have been idle before a real keystroke is sent
-
 server.registerTool("safari_native_key", {
   description:
-    "LAST RESORT. Sends a REAL keystroke through System Events (isTrusted), which raises Safari and uses the user's keyboard for a moment. Almost everything has a background route: " +
+    "Sends a REAL (isTrusted) keystroke. On an agent-window tab it goes to that window alone, in the background: no focus change, the user keeps typing elsewhere (needs cua-driver, and Safari not being the frontmost app). " +
+    "Otherwise it is a LAST RESORT through System Events that raises Safari. Page-scoped tools are still the first choice: " +
     "safari_click (puts the real caret), safari_set_caret / safari_select_text / safari_edit_text (text in contenteditable, input, Google Docs), safari_press (keys, incl. Cmd/Option/Shift combos, scoped to the page). Use this only for controls that ignore all synthetic input (e.g. Angular Material mat-select). " +
-    "Guards: needs allowForeground=true on every call; refused while the user has touched the keyboard/mouse in the last 3 s; refused on Google Docs/Sheets/Slides editors; shortcuts with command/control need allowShortcut=true and are never sent to the browser's own chrome keys (Cmd+Home/Up/Left/Right/[/]/L/T/W/N/Q...). " +
+    "Guards: the foreground route needs allowForeground=true and is refused while the user is at the Mac (keyboard/mouse input in the last 5 minutes); refused on Google Docs/Sheets/Slides editors; shortcuts with command/control need allowShortcut=true and are never sent to the browser's own chrome keys (Cmd+Home/Up/Left/Right/[/]/L/T/W/N/Q...). " +
     "It checks that the target window is frontmost and focused before typing and always restores the previously frontmost app and the user's own window/tab afterwards. Needs Accessibility permission for the calling app.",
   inputSchema: {
     key: z.string().describe("Down, Up, Left, Right, Return, Tab, Space, Escape, Delete, Home, End, PageUp, PageDown; any other value is typed as text."),
-    allowForeground: z.boolean().default(false).describe("Must be true: acknowledges that Safari is raised and the keyboard is used briefly."),
+    allowForeground: z.boolean().default(false).describe("Only for the foreground route: acknowledges that Safari is raised and the keyboard is used briefly."),
     allowShortcut: z.boolean().default(false).describe("Needed to send command/control combinations (never the browser-chrome ones)."),
     selector: z.string().optional().describe("Focus this element first (CSS selector)."),
     modifiers: z.array(z.enum(["command", "option", "control", "shift"])).default([]),
     repeat: z.number().default(1),
     tab,
   },
-}, wrap(async ({ key, allowForeground, allowShortcut, selector, modifiers, repeat, tab: t }) => {
-  if (!allowForeground) throw new Error("safari_native_key takes the foreground (raises Safari, uses your keyboard). Prefer safari_click / safari_set_caret / safari_edit_text / safari_press, which stay in the background. Pass allowForeground=true only when nothing else works.");
+}, rendered(wrap(async ({ key, allowForeground, allowShortcut, selector, modifiers, repeat, tab: t }) => {
   if ((modifiers.includes("command") || modifiers.includes("control")) && !allowShortcut) throw new Error("command/control shortcuts need allowShortcut=true. They would hit Safari's own shortcuts if the page does not take them: use safari_press (page-scoped) instead.");
   if (isBrowserShortcut(key, modifiers)) throw new Error(`${modifiers.join("+")}+${key} is a Safari browser shortcut (navigation/tabs/windows): refused. Use safari_press (scoped to the page, moves the caret only).`);
   const info = await runJs(t, "return {url:location.href}", { statements: true });
   if (isGoogleEditorUrl(info.url)) throw new Error("Real keystrokes are refused on Google Docs/Sheets/Slides (the caret there is not the DOM caret, so keys land in the wrong place). Use safari_click + safari_edit_text / safari_select_text / safari_press, which work in the page.");
-  const idle = await userIdleSeconds();
-  if (idle < NATIVE_KEY_MIN_IDLE) throw new Error(`The user touched the keyboard/mouse ${idle.toFixed(1)}s ago; not sending real keystrokes now. Retry later or use a background tool.`);
   if (selector) await runJs(t, `var e=document.querySelector(${J(selector)});if(!e)throw new Error('No element for selector');e.focus();return document.activeElement===e||e.contains(document.activeElement)`, { statements: true });
+  const sent = () => `sent ${KEY_CODES[key.toLowerCase()] !== undefined ? key : J(key)}${modifiers.length ? " + " + modifiers.join("+") : ""}${repeat > 1 ? " x" + Math.min(50, repeat | 0) : ""}`;
+  const presses = backgroundPresses(key, modifiers, repeat);
+  const { window: keyWindow } = await tabAddress(t);
+  if (presses && String(keyWindow) === storedAgentId()) {
+    await selectTab(t);
+    await runJs(t, "window.__smcpKeys=0;addEventListener('keydown',function(){window.__smcpKeys++},{capture:true,once:true});return true", { statements: true });
+    if (await sendKeysInBackground(storedAgentId(), presses)) {
+      await new Promise((r) => setTimeout(r, 300));
+      // a key that loads another page takes the counter with it: only a page that is still there and saw nothing is a failure
+      if ((await runJs(t, "return window.__smcpKeys", { statements: true }).catch(() => undefined)) === 0)
+        throw new Error("The key was posted to the agent window but did not reach the page (Safari's toolbar may hold the focus there): click into the page with safari_click and retry.");
+      return text(sent() + " in the background (no focus change)");
+    }
+  }
+  if (!allowForeground) throw new Error("This keystroke cannot be sent in the background (that needs an agent-window tab, cua-driver, Safari not frontmost, and a named key, letters or digits). Prefer safari_click / safari_set_caret / safari_edit_text / safari_press. allowForeground=true raises Safari and uses the keyboard, once the user is away.");
+  await assertUserAway("a real keystroke", "safari_click / safari_set_caret / safari_edit_text / safari_press work inside the page");
   // Remember what the user had in front so it can be put back afterwards.
   const [prevApp, prevWin, prevTab] = (await osa(`
 set tb to character id 9
@@ -596,7 +680,7 @@ end run`;
     const body = code !== undefined ? `key code ${code}${using}` : `keystroke ${J(key)}${using}`;
     const n = Math.max(1, Math.min(50, repeat | 0));
     await osa(`delay 0.3\ntell application "System Events"\n  repeat ${n} times\n    ${body}\n    delay 0.15\n  end repeat\nend tell`);
-    return text(`sent ${code !== undefined ? key : J(key)}${modifiers.length ? " + " + modifiers.join("+") : ""}${n > 1 ? " x" + n : ""}`);
+    return text(sent());
   } finally {
     await osa(`
 on run argv
@@ -614,7 +698,7 @@ on run argv
   if item 1 of argv is not "Safari" then tell application (item 1 of argv) to activate
 end run`, [prevApp, prevWin, prevTab, targetWin]).catch(() => {});
   }
-}));
+})));
 
 // A JavaScript alert/confirm/prompt/beforeunload dialog is drawn by Safari itself (not by the page), so no page script can
 // click it, and while it is open every do-JavaScript call blocks. It is a group of the window's tab group in the
@@ -775,15 +859,7 @@ reg("safari_screenshot", {
     "Screenshot a Safari window (CGWindowID capture: works even if covered, but only shows the window's CURRENT tab). Selects the tab first. Returns the image and saves a PNG under ~/.local/share/safari-mcp/shots/.",
   inputSchema: { tab, maxWidth: z.number().default(1600), savePath: z.string().optional() },
 }, wrap(async ({ tab: t, maxWidth, savePath }) => {
-  const script = FIND_TAB + `
-on run argv
-  set loc to my findTab(item 1 of argv, item 2 of argv, item 3 of argv)
-  tell application "Safari"
-    set current tab of window (item 1 of loc) to tab (item 2 of loc) of window (item 1 of loc)
-    return (id of window (item 1 of loc)) as text
-  end tell
-end run`;
-  const wid = await osa(script, await tabArgs(t));
+  const { wid } = await selectTab(t);
   await new Promise((r) => setTimeout(r, 500)); // let the tab render
   mkdirSync(SHOTS, { recursive: true });
   const out = savePath ? savePath.replace(/^~(?=$|\/)/, homedir()) : join(SHOTS, `shot-${Date.now()}.png`);
@@ -792,10 +868,11 @@ end run`;
     let e = ""; p.stderr.on("data", (d) => (e += d));
     p.on("close", (c) => (c === 0 ? res() : rej(new Error(`${cmd} failed: ${e.trim()}`))));
   });
+  const stale = wid === storedAgentId() && (await isCovered(wid));
   await run("screencapture", ["-x", "-o", "-l", wid, out]);
   await run("sips", ["-Z", String(maxWidth), out]);
   const b64 = readFileSync(out).toString("base64");
-  return { content: [{ type: "text", text: out }, { type: "image", data: b64, mimeType: "image/png" }] };
+  return { content: [{ type: "text", text: out + (stale ? "\nThe window is covered and could not be painted elsewhere: this image may be blank or out of date." : "") }, { type: "image", data: b64, mimeType: "image/png" }] };
 }));
 
 // ---------- saved logins and secret requests ----------
@@ -825,6 +902,10 @@ async function runJsSecret(tab, code, S) {
   catch (e) { throw new Error(redact(String((e && e.message) || e), S)); }
 }
 
+// After a password is submitted Safari asks to save it and comes forward on its own. SAFARI_MCP_PASSWORD_SUBMIT=allow is for a Mac where
+// Safari's AutoFill of user names and passwords is off, so that no sheet appears.
+const assertMaySubmitPassword = () => process.env.SAFARI_MCP_PASSWORD_SUBMIT === "allow" ? undefined :
+  assertUserAway("submitting a password (Safari comes forward with its Save Password sheet)", "fill without submitting, then safari_window action=show and ask the user to press Sign in; do not click it yourself");
 const SAVE_PROMPT = "Safari may now show its own \"Save Password?\" sheet and bring its window forward; only the user can answer it (Not Now). The server never presses it.";
 const APPROVAL_HELP = "macOS is asking the user to let this tool read the saved password (a Keychain dialog: Allow / Always Allow). Only the user can answer it. Nothing was filled; call again after they have.";
 
@@ -853,7 +934,7 @@ server.registerTool("keychain_fill_login", {
     submit: z.boolean().default(false), tab,
     approvalSeconds: z.number().int().min(5).max(300).default(60).describe("How long to wait for the user's Keychain approval."),
   },
-}, secretTool(async ({ site, account, submit, tab: t, approvalSeconds }, S) => {
+}, rendered(secretTool(async ({ site, account, submit, tab: t, approvalSeconds }, S) => {
   const probe = await runJs(t, LOGIN_PROBE_JS, { statements: true });
   const page = pageDestinationDecision({ pageUrl: probe.href, allowLocalhost: TEST_MODE });
   if (!page.ok) throw new Error("refused: " + page.reason);
@@ -864,12 +945,13 @@ server.registerTool("keychain_fill_login", {
   if (site && (!hostOf(site) || siteKey(hostOf(site)) !== siteKey(page.pageHost))) throw new Error("refused: site " + (hostOf(site) || "(invalid)") + " is not the page's site " + page.pageHost);
   const all = await listLogins({ keychain: KEYCHAIN });
   const here = all.filter((i) => loginHostDecision({ pageUrl: probe.href, server: i.server, allowLocalhost: TEST_MODE }).ok);
-  if (!here.length) throw new Error("refused: no saved login in the login keychain for " + page.pageHost + (all.length ? " (" + all.length + " saved login(s) exist for other sites: " + [...new Set(all.map((i) => i.host))].slice(0, 5).join(", ") + "; they are never offered to this page)" : "") + ". Logins in iCloud Keychain / the Passwords app are not readable here; keychain_save_login adds one.");
+  if (!here.length) throw new Error("refused: no saved login in the login keychain for " + page.pageHost + (all.length ? " (" + all.length + " saved login(s) exist for other sites: " + [...new Set(all.map((i) => i.host))].slice(0, 5).join(", ") + "; they are never offered to this page)" : "") + ". Logins in iCloud Keychain / the Passwords app are not readable here; keychain_save_login adds one. " + USER_STEP_NOTE);
   const accounts = [...new Set(here.map((i) => i.account))];
   if (account && !accounts.includes(account)) throw new Error("no saved login for that account on " + page.pageHost + "; saved accounts: " + accounts.join(", "));
   if (!account && accounts.length > 1) return json({ ok: false, status: "choose_account", host: page.pageHost, accounts, message: "several saved accounts; call again with account" });
   const item = here.find((i) => i.account === (account || accounts[0]));
   let password = null;
+  if (submit && probe.step !== "username") await assertMaySubmitPassword();
   if (probe.step !== "username") { // the username step needs no secret, so no Keychain prompt
     const r = await readPassword({ server: item.server, account: item.account, keychain: KEYCHAIN, timeoutMs: approvalSeconds * 1000 });
     if (r.status === "waiting") return json({ ok: false, status: "waiting_for_keychain_approval", host: page.pageHost, account: item.account, message: APPROVAL_HELP });
@@ -885,7 +967,7 @@ server.registerTool("keychain_fill_login", {
   return json({ ok: true, host: page.pageHost, account: item.account, step: probe.step, filled: out.filled, submitted: out.submitted || false,
     ...(out.submitted && probe.step !== "username" ? { note: SAVE_PROMPT } : {}),
     ...(probe.step === "username" ? { next: "username step filled; when the password page has loaded, call keychain_fill_login again" } : {}) });
-}));
+})));
 
 const TARGET = z.object({
   type: z.enum(["page", "keychain", "file"]).describe("Where the secret goes: page (a field in a tab) | keychain (login keychain item) | file (mode 600). For a command use run_with_secret."),
@@ -913,6 +995,7 @@ async function secretRequest({ note, kind, target: T, timeoutSeconds }) {
   let target;
   if (T.type === "page") {
     if (!T.selector && !T.text) throw new Error("a page target needs selector or text (the field to fill)");
+    if (kind === "password" && (T.submit || T.click || T.click_selector)) await assertMaySubmitPassword();
     target = { type: "page", ...(await tabAddress(T.tab)), selector: T.selector, text: T.text, nth: T.nth, submit: !!T.submit, click: T.click, click_selector: T.click_selector };
   } else if (T.type === "keychain") {
     const h = hostOf(T.server);
@@ -923,7 +1006,8 @@ async function secretRequest({ note, kind, target: T, timeoutSeconds }) {
     if (!T.path) throw new Error("a file target needs path");
     target = { type: "file", path: resolve(T.path.replace(/^~(?=$|\/)/, homedir())), overwrite: !!T.overwrite };
   }
-  return json(await askHub({ target, kind, note, timeoutSeconds }));
+  const r = await askHub({ target, kind, note, timeoutSeconds });
+  return json(r.page?.asks_for ? { ...r, next: USER_STEP_NOTE } : r);
 }
 
 const WAIT_NOTE = "A dialog on the Mac and the paired iPhone (Master Agent app) ask at the same time; the first answer wins. No answer gives status timed_out. ";
@@ -1057,7 +1141,7 @@ server.registerTool("safari_batch", {
     ])).min(1).max(MAX_BATCH),
     tab,
   },
-}, wrap(async ({ steps, tab: batchTab }) => {
+}, rendered(wrap(async ({ steps, tab: batchTab }) => {
   const lines = [], images = [];
   let cur = batchTab, last = batchTab; // cur: default for steps without a tab; last: the tab the latest step used (the footer reads it)
   for (const [n, step] of steps.entries()) {
@@ -1093,6 +1177,17 @@ server.registerTool("safari_batch", {
   try { const p = await runJs(last, "return {url:location.href,title:document.title}", { statements: true, osaTimeoutMs: 4000 }); page = `${p.url} | ${p.title}`; }
   catch { page = "unreadable (a native dialog may be open: use a dialog step)"; }
   return { content: [{ type: "text", text: truncate(`${lines.join("\n")}\n${done ? `all ${steps.length} step(s) ran` : `stopped at step ${lines.length} of ${steps.length}`}\npage: ${page}`) }, ...images] };
-}));
+})));
+
+// The agent window goes with the server. A server that is killed outright leaves that to the keeper process.
+let leaving = false;
+const bye = async () => {
+  if (leaving) return;
+  leaving = true;
+  await release().catch(() => {});
+  process.exit(0);
+};
+process.stdin.on("end", bye);
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, bye);
 
 await server.connect(new StdioServerTransport());

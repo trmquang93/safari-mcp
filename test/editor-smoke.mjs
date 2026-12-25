@@ -1,5 +1,5 @@
 // Background-editing smoke test: click a heading in a contenteditable page, replace its text, and prove that the right line changed,
-// the frontmost app did not change, Cmd+Home never reached Safari's chrome, and real keystrokes are refused.
+// the frontmost app did not change, Cmd+Home never reached Safari's chrome, and the real-keystroke guards hold.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import assert from "node:assert/strict";
@@ -46,8 +46,8 @@ try {
   const after = await doc();
   console.log("doc after:", after);
   assert.deepEqual(after, ["H1:XIntroduction", "P:First paragraph of the document.", "H2:Budget 2027", "P:Second paragraph with numbers.", "H2:Timeline (draft)", "P:Third paragraph."]);
-  // 5. real keystrokes are refused by default
-  await assert.rejects(call("safari_native_key", { key: "a", tab: T }), /takes the foreground/);
+  // 5. a key that cannot go in the background is refused without allowForeground, and browser shortcuts always are
+  await assert.rejects(call("safari_native_key", { key: "!", tab: T }), /cannot be sent in the background/);
   await assert.rejects(call("safari_native_key", { key: "Home", modifiers: ["command"], allowForeground: true, allowShortcut: true, tab: T }), /browser shortcut/);
   await assert.rejects(call("safari_native_key", { key: "a", modifiers: ["command"], allowForeground: true, tab: T }), /allowShortcut/);
   console.log("native_key guards ok");
