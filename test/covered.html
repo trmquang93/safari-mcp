@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><title>safari-mcp covered page</title>
+<style>body{font:28px -apple-system;margin:40px}#menu{display:none;border:2px solid #333;width:320px;padding:10px 20px;background:#ffd;margin-top:8px}button,input{font:inherit;padding:6px 14px}</style>
+<h1>Covered-window test</h1>
+<button id="open">Open menu</button>
+<div id="menu" role="menu"><p>Menu item one</p><p>Menu item two</p></div>
+<p>Painted frames: <b id="count">0</b></p>
+<p><input id="kbd" placeholder="real keys go here"> <span id="trusted"></span></p>
+<script>
+  let n = 0;
+  (function paint() { count.textContent = ++n; requestAnimationFrame(paint); })();
+  // like a console's menu: it opens only once the page gets animation frames
+  document.getElementById("open").onclick = () => requestAnimationFrame(() => requestAnimationFrame(() => (menu.style.display = "block")));
+  kbd.addEventListener("keydown", (e) => (trusted.textContent += e.key + (e.isTrusted ? " (trusted) " : " (synthetic) ")));
+</script>

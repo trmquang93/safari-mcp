@@ -579,9 +579,16 @@ export function focusRefusal(what, idleSeconds, route) {
   return `Refused: ${what} would take the screen or keyboard, and the user ${seen} (allowed only after ${USER_AWAY_SECONDS}s without input). Do not work around it with osascript activate, open -a or bring_to_front. Background route: ${route}`;
 }
 
+/** macOS virtual key codes (ANSI layout) of the letters and digits. */
+const CHAR_CODES = {
+  a: 0, s: 1, d: 2, f: 3, h: 4, g: 5, z: 6, x: 7, c: 8, v: 9, b: 11, q: 12, w: 13, e: 14, r: 15, y: 16, t: 17, o: 31, u: 32,
+  i: 34, p: 35, l: 37, j: 38, k: 40, n: 45, m: 46, 1: 18, 2: 19, 3: 20, 4: 21, 6: 22, 5: 23, 9: 25, 7: 26, 8: 28, 0: 29,
+};
+
 /**
- * The presses for a background keystroke, in cua-driver's names; null when it cannot be sent that way: punctuation and non-ASCII, and
- * command/control shortcuts (those can go through Safari's menus, which act on whatever window has Safari's focus).
+ * The presses for a background keystroke ({code, modifiers, char}); null when it cannot be sent that way: punctuation and non-ASCII,
+ * and command/control shortcuts (those can go through Safari's menus, which act on whatever window has Safari's focus). char goes
+ * with the event so that a letter arrives as itself under any keyboard layout.
  */
 export function backgroundPresses(key, modifiers, repeat) {
   if (modifiers.includes("command") || modifiers.includes("control")) return null;
@@ -589,8 +596,11 @@ export function backgroundPresses(key, modifiers, repeat) {
   const name = String(key).toLowerCase();
   const named = KEY_CODES[name] !== undefined;
   if (!named && !/^[a-z0-9]+$/i.test(key)) return null;
-  const one = named ? [{ key: ({ enter: "return", esc: "escape", backspace: "delete" })[name] || name, modifiers: mods }]
-    : [...key].map((c) => ({ key: c.toLowerCase(), modifiers: /[A-Z]/.test(c) && !mods.includes("shift") ? [...mods, "shift"] : mods }));
+  const one = named ? [{ code: KEY_CODES[name], modifiers: mods }]
+    : [...key].map((c) => {
+      const m = /[A-Z]/.test(c) && !mods.includes("shift") ? [...mods, "shift"] : mods;
+      return { code: CHAR_CODES[c.toLowerCase()], modifiers: m, char: m.includes("shift") ? c.toUpperCase() : c };
+    });
   const n = Math.max(1, Math.min(50, repeat | 0));
   return Array.from({ length: n }, () => one).flat();
 }

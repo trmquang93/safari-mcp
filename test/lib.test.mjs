@@ -305,9 +305,10 @@ test("focusRefusal: refused while the user is at the Mac or idle time is unknown
   assert.equal(focusRefusal("x", Infinity, "y"), null);
 });
 test("backgroundPresses: named keys and letters only, capitals get shift, repeat is capped", () => {
-  assert.deepEqual(backgroundPresses("Enter", ["shift"], 1), [{ key: "return", modifiers: ["shift"] }]);
+  assert.deepEqual(backgroundPresses("Enter", ["shift"], 1), [{ code: 36, modifiers: ["shift"] }]);
   for (const m of ["command", "control"]) assert.equal(backgroundPresses("a", [m], 1), null);
-  assert.deepEqual(backgroundPresses("aB", [], 1), [{ key: "a", modifiers: [] }, { key: "b", modifiers: ["shift"] }]);
+  assert.deepEqual(backgroundPresses("aB", [], 1), [{ code: 0, modifiers: [], char: "a" }, { code: 11, modifiers: ["shift"], char: "B" }]);
+  assert.equal(new Set([..."abcdefghijklmnopqrstuvwxyz0123456789"].map((c) => backgroundPresses(c, [], 1)[0].code)).size, 36);
   assert.equal(backgroundPresses("Down", [], 500).length, 50);
   for (const k of ["a b", "é", "!", ""]) assert.equal(backgroundPresses(k, [], 1), null);
 });

@@ -28,7 +28,7 @@ on run argv
   set out to "front=" & fa & linefeed
   tell application "Safari"
     repeat with w in windows
-      if (id of w) is not aid then
+      if (id of w) is not aid and (count of tabs of w) > 0 then -- a closed window lingers with no tabs until Safari drops it
         set cur to 0
         try
           set cur to index of current tab of w

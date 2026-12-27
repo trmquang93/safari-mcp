@@ -11,7 +11,7 @@ import { z } from "zod";
 import { parseTab, pageLoaded, wrapJs, wrapJsAsync, pollJs, needsAsync, KEY_CODES, parseResult, truncate, hint, chunkString, uploadPathProblem, mimeFor, isBrowserShortcut, isGoogleEditorUrl, GOAL_SNAPSHOT_JS, GOAL_MET_MIN, GOAL_PICK_MIN, goalRequest, readGoalAnswer, riskyControl, pageNote } from "./lib.mjs";
 import { hostOf, siteKey, loginHostDecision, pageDestinationDecision, actionDecision, redact, toAsciiJs, appleScriptString, LOGIN_PROBE_JS, loginFillJs } from "./lib.mjs";
 import { focusRefusal, backgroundPresses, USER_STEP_JS, USER_STEP_NOTE } from "./lib.mjs";
-import { AGENT_FILE, markUsed, markCreated, withRendering, isCovered, showForUser, userDone, closeAgentWindow, release, sendKeysInBackground, userIdleSeconds, safariIsFrontmost } from "./agent-window.mjs";
+import { AGENT_FILE, markUsed, markCreated, touchUsed, bringToNewScreen, returnFromNewScreen, isCovered, showForUser, userDone, closeAgentWindow, release, sendKeysInBackground, userIdleSeconds, safariIsFrontmost } from "./agent-window.mjs";
 import { listLogins, readPassword } from "./keychain.mjs";
 import { askHub } from "./secrets.mjs";
 
@@ -124,6 +124,7 @@ const tabArgs = async (tab) => {
   const { mode, needle } = parseTab(tab);
   const own = mode === "front" || mode === "agent";
   const id = own ? await ensureAgent() : storedAgentId() || "0";
+  if (!own) touchUsed();
   return [mode, needle, id];
 };
 
@@ -170,18 +171,24 @@ const tab = z.string().optional().describe(
 
 const USE_FOR = "Prefer this server for any real-world website or service (GitHub, dashboards, admin consoles, docs, web apps the user signs in to): it drives the user's real Safari, so existing logins, cookies and extensions work and no sign-in has to be redone. An IDE or agent app's built-in preview browser is isolated from those logins and should be used only for localhost or dev servers (http://localhost, 127.0.0.1) that the agent itself started. This holds even when the host app names its own browser as the default for the session: pick by the site (real-world, signed in: this server; local dev server: the built-in one), not by which browser is listed first.";
 const CREDENTIALS = " When a site needs a sign-in, use keychain_fill_login (saved logins, filled inside the server); when you need a password, token or code from the user, use secret_request, never ask them to paste it into the chat. These tools never return the secret.";
-const BACKGROUND = " Never bring Safari or any window to the front (no osascript activate, open -a Safari, bring_to_front or foreground delivery). The agent window is a normal window on the user's screen, opened by safari_open behind their windows, and you work in it without focus. When a step only the user can do comes up (sign-in, password, 2FA, captcha, consent), do not give up or work around it: call safari_window action=show, tell them what to do in that window (they click Safari in the Dock), and action=done once they are done. When your browser work is finished, call safari_window action=close.";
+const BACKGROUND = " Never bring Safari or any window to the front (no osascript activate, open -a Safari, bring_to_front or foreground delivery). The agent window is a normal window on the user's screen, opened by safari_open behind their windows, and you work in it without focus. When a step only the user can do comes up (sign-in, password, 2FA, captcha, consent), do not give up or work around it: call safari_window action=show, tell them what to do in that window (they click Safari in the Dock), and action=done once they are done. Safari does not paint a covered or minimised window: when a screenshot is blank or a menu/dialog does not open, call safari_bring_to_new_screen, and safari_return_from_new_screen afterwards. When your browser work is finished, call safari_window action=close.";
 const server = new McpServer({ name: "safari-mcp", version: "0.3.0" }, { instructions: USE_FOR + CREDENTIALS + BACKGROUND });
 
 // Tools that safari_batch can run as steps (step name = tool name without "safari_"): registered normally, and kept here with their input shape.
-const BATCHABLE = new Set(["open", "js", "read", "elements", "click", "type", "upload", "press", "dialog", "wait", "screenshot", "set_caret", "select_text", "edit_text"]);
+const BATCHABLE = new Set(["open", "js", "read", "elements", "click", "type", "upload", "press", "dialog", "wait", "screenshot", "set_caret", "select_text", "edit_text", "bring_to_new_screen", "return_from_new_screen"]);
 const STEPS = {};
-// Steps that need a painted page: while the agent window is covered they run with it lent to the virtual display.
+// Steps that need a painted page. Safari does not paint a covered window: their result says so and names the tool that helps.
 const RENDERS = new Set(["safari_click", "safari_type", "safari_upload", "safari_press", "safari_wait", "safari_screenshot", "safari_set_caret", "safari_select_text", "safari_edit_text"]);
-const rendered = (handler, needs = () => true) => async (a) => {
+const COVERED_HINT = "The agent window is covered or minimised, so Safari is not painting it (blank or out-of-date screenshots, menus and dialogs that do not open): " +
+  "call safari_bring_to_new_screen, repeat the step, and call safari_return_from_new_screen when done.";
+const hinted = (handler, needs = () => true) => async (a) => {
+  const r = await handler(a);
   const wid = storedAgentId();
-  if (!wid || !needs(a) || !(await inAgentWindow(a.tab, wid))) return handler(a);
-  return withRendering(wid, () => handler(a));
+  if (wid && needs(a) && (await inAgentWindow(a.tab, wid)) && (await isCovered(wid))) {
+    const at = r.content.findIndex((c) => c.type === "text");
+    if (at >= 0) r.content[at] = { type: "text", text: r.content[at].text + "\n" + COVERED_HINT };
+  }
+  return r;
 };
 async function inAgentWindow(t, wid) {
   const { mode } = parseTab(t);
@@ -189,11 +196,11 @@ async function inAgentWindow(t, wid) {
   try { return String((await tabAddress(t)).window) === wid; } catch { return false; }
 }
 function reg(name, spec, handler) {
-  if (RENDERS.has(name)) handler = rendered(handler);
-  if (name === "safari_open") handler = rendered(handler, (a) => a.foreground || a.mode === "same_tab"); // a new background tab is not painted anywhere
-  server.registerTool(name, spec, handler);
   const step = name.replace(/^safari_/, "");
-  if (BATCHABLE.has(step)) STEPS[step] = { shape: spec.inputSchema, handler };
+  if (BATCHABLE.has(step)) STEPS[step] = { shape: spec.inputSchema, handler }; // a batch hints once, about the whole run
+  if (RENDERS.has(name)) handler = hinted(handler);
+  if (name === "safari_open") handler = hinted(handler, (a) => a.foreground || a.mode === "same_tab"); // a new background tab is not painted anywhere
+  server.registerTool(name, spec, handler);
 }
 
 // ---------- tabs ----------
@@ -335,12 +342,12 @@ end run`, [wid, ti]);
 
 server.registerTool("safari_select_tab", {
   description: "Make a tab the current tab of its window. Needed before a screenshot of a background tab. On one of YOUR tabs this changes what you see: prefer agent:<n> tabs.",
-  inputSchema: { tab, raise: z.boolean().default(false).describe("Also raise its window to the front. Not done while the user is at the Mac (the tab is still selected); agent-window pages render without it.") },
+  inputSchema: { tab, raise: z.boolean().default(false).describe("Also raise its window to the front. Not done while the user is at the Mac (the tab is still selected); not needed for the agent window (safari_bring_to_new_screen paints a covered one).") },
 }, wrap(async ({ tab: t, raise }) => {
   const { wid, wi, ti } = await selectTab(t);
   if (!raise) return text(`${wi}:${ti}`);
   if (focusRefusal("raise", await userIdleSeconds(), ""))
-    return text(`${wi}:${ti} (selected, not raised: the user is at the Mac. Agent-window pages are painted without it; if the user must act there use safari_window show)`);
+    return text(`${wi}:${ti} (selected, not raised: the user is at the Mac. For a covered agent window use safari_bring_to_new_screen; if the user must act there use safari_window show)`);
   await osa(`on run argv
   tell application "Safari" to set index of (first window whose id is (item 1 of argv as integer)) to 1
 end run`, [wid]);
@@ -384,6 +391,28 @@ on run argv
 end run`;
   return text(await osa(script, await tabArgs(t)));
 }));
+
+// ---------- the virtual screen ----------
+reg("safari_bring_to_new_screen", {
+  description:
+    "Move the MCP's own agent window to a virtual screen (created by this server, invisible to the user) so Safari paints it. " +
+    "WHEN: the agent window is covered by other windows or minimised and you see it: a blank, black or out-of-date screenshot; a menu, dropdown, popover or dialog that does not open or stays empty after a click; a page that never finishes rendering or waits that time out (typical of Google Play Console and Firebase console). " +
+    "Also when a click/type/wait/screenshot result says the window is covered. Then repeat the step. Not needed otherwise. " +
+    "The window stays there until safari_return_from_new_screen: call that as soon as the steps that need painting are done (it also returns by itself after 5 minutes without use). " +
+    "Never raises or focuses Safari and never touches the user's windows. While it exists macOS sees a second screen off the bottom-right corner of the main one.",
+  inputSchema: {},
+}, wrap(async () => {
+  const wid = await ensureAgent();
+  const { already, painted } = await bringToNewScreen(wid);
+  return text((already ? "the agent window is already on the new screen" : "the agent window is on the new screen") +
+    (painted ? " and Safari is painting it." : ", but its current page still reports hidden: check with safari_screenshot.") +
+    " Call safari_return_from_new_screen when done.");
+}));
+
+reg("safari_return_from_new_screen", {
+  description: "Send the agent window back to exactly where it was (position, size, minimised) and remove the virtual screen. Call it once the steps that needed safari_bring_to_new_screen are done.",
+  inputSchema: {},
+}, wrap(async () => text((await returnFromNewScreen()) ? "the agent window is back where it was; the new screen is removed" : "the agent window was not on a new screen")));
 
 // ---------- page access ----------
 reg("safari_js", {
@@ -607,7 +636,7 @@ reg("safari_press", {
 
 server.registerTool("safari_native_key", {
   description:
-    "Sends a REAL (isTrusted) keystroke. On an agent-window tab it goes to that window alone, in the background: no focus change, the user keeps typing elsewhere (needs cua-driver, and Safari not being the frontmost app). " +
+    "Sends a REAL (isTrusted) keystroke. On an agent-window tab it goes to that window alone, in the background: no focus change, the user keeps typing elsewhere (needs Accessibility permission for the calling app, and Safari not being the frontmost app). " +
     "Otherwise it is a LAST RESORT through System Events that raises Safari. Page-scoped tools are still the first choice: " +
     "safari_click (puts the real caret), safari_set_caret / safari_select_text / safari_edit_text (text in contenteditable, input, Google Docs), safari_press (keys, incl. Cmd/Option/Shift combos, scoped to the page). Use this only for controls that ignore all synthetic input (e.g. Angular Material mat-select). " +
     "Guards: the foreground route needs allowForeground=true and is refused while the user is at the Mac (keyboard/mouse input in the last 5 minutes); refused on Google Docs/Sheets/Slides editors; shortcuts with command/control need allowShortcut=true and are never sent to the browser's own chrome keys (Cmd+Home/Up/Left/Right/[/]/L/T/W/N/Q...). " +
@@ -621,7 +650,7 @@ server.registerTool("safari_native_key", {
     repeat: z.number().default(1),
     tab,
   },
-}, rendered(wrap(async ({ key, allowForeground, allowShortcut, selector, modifiers, repeat, tab: t }) => {
+}, hinted(wrap(async ({ key, allowForeground, allowShortcut, selector, modifiers, repeat, tab: t }) => {
   if ((modifiers.includes("command") || modifiers.includes("control")) && !allowShortcut) throw new Error("command/control shortcuts need allowShortcut=true. They would hit Safari's own shortcuts if the page does not take them: use safari_press (page-scoped) instead.");
   if (isBrowserShortcut(key, modifiers)) throw new Error(`${modifiers.join("+")}+${key} is a Safari browser shortcut (navigation/tabs/windows): refused. Use safari_press (scoped to the page, moves the caret only).`);
   const info = await runJs(t, "return {url:location.href}", { statements: true });
@@ -630,18 +659,21 @@ server.registerTool("safari_native_key", {
   const sent = () => `sent ${KEY_CODES[key.toLowerCase()] !== undefined ? key : J(key)}${modifiers.length ? " + " + modifiers.join("+") : ""}${repeat > 1 ? " x" + Math.min(50, repeat | 0) : ""}`;
   const presses = backgroundPresses(key, modifiers, repeat);
   const { window: keyWindow } = await tabAddress(t);
+  let why = "that needs an agent-window tab and a named key, letters or digits";
   if (presses && String(keyWindow) === storedAgentId()) {
     await selectTab(t);
     await runJs(t, "window.__smcpKeys=0;addEventListener('keydown',function(){window.__smcpKeys++},{capture:true,once:true});return true", { statements: true });
-    if (await sendKeysInBackground(storedAgentId(), presses)) {
+    const r = await sendKeysInBackground(storedAgentId(), presses).catch((e) => { if (allowForeground) return { sent: false, why: e.message }; throw e; });
+    if (r.sent) {
       await new Promise((r) => setTimeout(r, 300));
       // a key that loads another page takes the counter with it: only a page that is still there and saw nothing is a failure
       if ((await runJs(t, "return window.__smcpKeys", { statements: true }).catch(() => undefined)) === 0)
         throw new Error("The key was posted to the agent window but did not reach the page (Safari's toolbar may hold the focus there): click into the page with safari_click and retry.");
       return text(sent() + " in the background (no focus change)");
     }
+    why = r.why;
   }
-  if (!allowForeground) throw new Error("This keystroke cannot be sent in the background (that needs an agent-window tab, cua-driver, Safari not frontmost, and a named key, letters or digits). Prefer safari_click / safari_set_caret / safari_edit_text / safari_press. allowForeground=true raises Safari and uses the keyboard, once the user is away.");
+  if (!allowForeground) throw new Error("This keystroke cannot be sent in the background (" + why + "). Prefer safari_click / safari_set_caret / safari_edit_text / safari_press. allowForeground=true raises Safari and uses the keyboard, once the user is away.");
   await assertUserAway("a real keystroke", "safari_click / safari_set_caret / safari_edit_text / safari_press work inside the page");
   // Remember what the user had in front so it can be put back afterwards.
   const [prevApp, prevWin, prevTab] = (await osa(`
@@ -856,7 +888,7 @@ server.registerTool("safari_extract_to_file", {
 // ---------- screenshot ----------
 reg("safari_screenshot", {
   description:
-    "Screenshot a Safari window (CGWindowID capture: works even if covered, but only shows the window's CURRENT tab). Selects the tab first. Returns the image and saves a PNG under ~/.local/share/safari-mcp/shots/.",
+    "Screenshot a Safari window (CGWindowID capture, of the window's CURRENT tab only). A covered or minimised agent window is not painted: see safari_bring_to_new_screen. Selects the tab first. Returns the image and saves a PNG under ~/.local/share/safari-mcp/shots/.",
   inputSchema: { tab, maxWidth: z.number().default(1600), savePath: z.string().optional() },
 }, wrap(async ({ tab: t, maxWidth, savePath }) => {
   const { wid } = await selectTab(t);
@@ -868,11 +900,10 @@ reg("safari_screenshot", {
     let e = ""; p.stderr.on("data", (d) => (e += d));
     p.on("close", (c) => (c === 0 ? res() : rej(new Error(`${cmd} failed: ${e.trim()}`))));
   });
-  const stale = wid === storedAgentId() && (await isCovered(wid));
   await run("screencapture", ["-x", "-o", "-l", wid, out]);
   await run("sips", ["-Z", String(maxWidth), out]);
   const b64 = readFileSync(out).toString("base64");
-  return { content: [{ type: "text", text: out + (stale ? "\nThe window is covered and could not be painted elsewhere: this image may be blank or out of date." : "") }, { type: "image", data: b64, mimeType: "image/png" }] };
+  return { content: [{ type: "text", text: out }, { type: "image", data: b64, mimeType: "image/png" }] };
 }));
 
 // ---------- saved logins and secret requests ----------
@@ -934,7 +965,7 @@ server.registerTool("keychain_fill_login", {
     submit: z.boolean().default(false), tab,
     approvalSeconds: z.number().int().min(5).max(300).default(60).describe("How long to wait for the user's Keychain approval."),
   },
-}, rendered(secretTool(async ({ site, account, submit, tab: t, approvalSeconds }, S) => {
+}, secretTool(async ({ site, account, submit, tab: t, approvalSeconds }, S) => {
   const probe = await runJs(t, LOGIN_PROBE_JS, { statements: true });
   const page = pageDestinationDecision({ pageUrl: probe.href, allowLocalhost: TEST_MODE });
   if (!page.ok) throw new Error("refused: " + page.reason);
@@ -967,7 +998,7 @@ server.registerTool("keychain_fill_login", {
   return json({ ok: true, host: page.pageHost, account: item.account, step: probe.step, filled: out.filled, submitted: out.submitted || false,
     ...(out.submitted && probe.step !== "username" ? { note: SAVE_PROMPT } : {}),
     ...(probe.step === "username" ? { next: "username step filled; when the password page has loaded, call keychain_fill_login again" } : {}) });
-})));
+}));
 
 const TARGET = z.object({
   type: z.enum(["page", "keychain", "file"]).describe("Where the secret goes: page (a field in a tab) | keychain (login keychain item) | file (mode 600). For a command use run_with_secret."),
@@ -1123,7 +1154,7 @@ async function runGoal({ goal, text: typed, maxSteps, tab: t }) {
 server.registerTool("safari_batch", {
   description:
     `Run up to ${MAX_BATCH} steps in order in ONE call and get one text report; it stops at the first step that fails. Use it for a whole flow instead of one tool call per action. ` +
-    "Steps: open, click, type, press, wait, js, read, elements, upload, dialog, screenshot (each takes the same arguments as its safari_<name> tool, plus tool:\"<name>\"), and goal. " +
+    "Steps: open, click, type, press, wait, js, read, elements, upload, dialog, screenshot, bring_to_new_screen, return_from_new_screen (each takes the same arguments as its safari_<name> tool, plus tool:\"<name>\"), and goal. " +
     "`goal` is the one model-driven step (TypeSafe, needs TYPESAFE_API_KEY): give the end state of a stretch you cannot spell out as exact steps (\"open the Settings tab\") and max_steps; each round it reads the page's controls, picks one, and clicks it or fills a field with `text`. " +
     "Everything else is plain code with no model. Prefer exact steps when you know the selector or label. A goal sends the page URL (no query), title, ~600 chars of visible text and the control labels to api.typesafe.ai; it never reads field values or password fields. " +
     "A click that raises a native confirm/alert would block the page: give that click answerDialog accept|dismiss (it clicks from a timer, then presses the button). An `open` step makes later steps without their own tab use the tab it opened.",
@@ -1141,7 +1172,7 @@ server.registerTool("safari_batch", {
     ])).min(1).max(MAX_BATCH),
     tab,
   },
-}, rendered(wrap(async ({ steps, tab: batchTab }) => {
+}, hinted(wrap(async ({ steps, tab: batchTab }) => {
   const lines = [], images = [];
   let cur = batchTab, last = batchTab; // cur: default for steps without a tab; last: the tab the latest step used (the footer reads it)
   for (const [n, step] of steps.entries()) {
@@ -1177,7 +1208,7 @@ server.registerTool("safari_batch", {
   try { const p = await runJs(last, "return {url:location.href,title:document.title}", { statements: true, osaTimeoutMs: 4000 }); page = `${p.url} | ${p.title}`; }
   catch { page = "unreadable (a native dialog may be open: use a dialog step)"; }
   return { content: [{ type: "text", text: truncate(`${lines.join("\n")}\n${done ? `all ${steps.length} step(s) ran` : `stopped at step ${lines.length} of ${steps.length}`}\npage: ${page}`) }, ...images] };
-})));
+}), ({ steps }) => !steps.some((s) => s.tool === "bring_to_new_screen") && steps.some((s) => s.tool === "goal" || RENDERS.has("safari_" + s.tool))));
 
 // The agent window goes with the server. A server that is killed outright leaves that to the keeper process.
 let leaving = false;
