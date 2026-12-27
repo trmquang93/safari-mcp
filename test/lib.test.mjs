@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import { parseTab, pageLoaded, pageNote, wrapJs, parseResult, truncate, hint, focusRefusal, USER_AWAY_SECONDS, backgroundPresses, USER_STEP_JS, USER_STEP_NOTE } from "../lib.mjs";
+import { parseTab, pageLoaded, pageNote, wrapJs, parseResult, truncate, hint, focusRefusal, USER_AWAY_SECONDS, backgroundPresses, USER_STEP_JS, USER_STEP_NOTE, frameDecision, frameLoginPlan, pickFrameField, pickFrameBoxes, pickFrameButton, pickFrameControl, screenIsLocked, DIALOG_LOCKED, rowsOfPage, frameElements, frameText, approvalCommand, approvedAnswer } from "../lib.mjs";
 
 test("parseTab: front by default, so a missing tab never targets a random one", () => {
   assert.deepEqual(parseTab(undefined), { mode: "front", needle: "" });
@@ -320,4 +320,103 @@ test("USER_STEP_JS: true only for a visible, usable sign-in or code field", () =
   assert.equal(run([field(0), field(10, { disabled: true }), field(10, { vis: "hidden" })]), false);
   assert.equal(run([field(0), field(10)]), true);
   assert.match(USER_STEP_NOTE, /safari_window action=show.*action=done/);
+});
+
+// ---------- frames, shadow roots, the locked screen ----------
+const PAGE = "https://shop.example.com/cart", SAME = "https://login.example.com/f", OTHER = "https://id.vendor.net/f";
+let n = 0;
+const row = (label, frames, role = "AXTextField", extra = {}) => ({ i: n++, role, subrole: "", label, frames, ...extra });
+const user = (f) => row("Email or account", f), pass = (f) => row("Password", f, "AXTextField", { subrole: "AXSecureTextField" });
+const btn = (label, f) => row(label, f, "AXButton");
+
+test("frameDecision: https all the way or refused; an unverifiable document is refused", () => {
+  const ok = frameDecision({ frames: [PAGE, SAME] });
+  assert.deepEqual([ok.ok, ok.thirdParty, ok.origin, ok.host], [true, false, "https://login.example.com", "login.example.com"]);
+  for (const frames of [[PAGE, "http://login.example.com/f"], ["http://shop.example.com/", SAME], [PAGE, "about:srcdoc"], [PAGE, "data:text/html,x"], [PAGE, ""], [PAGE, "http://ads.net/", SAME], []])
+    assert.equal(frameDecision({ frames }).ok, false, JSON.stringify(frames));
+  assert.equal(frameDecision({ frames: [PAGE, "about:blank", SAME] }).ok, true, "an about:blank wrapper takes its parent's origin");
+});
+
+test("frameDecision: another site than the page or than expected is thirdParty (shown to the owner), not refused", () => {
+  assert.equal(frameDecision({ frames: [PAGE, OTHER] }).thirdParty, true);
+  assert.equal(frameDecision({ frames: [PAGE, OTHER], expected: "vendor.net" }).thirdParty, true, "naming the frame does not waive the approval: it is still not the page's site");
+  assert.equal(frameDecision({ frames: [PAGE, SAME], expected: "vendor.net" }).thirdParty, true);
+  assert.equal(frameDecision({ frames: [PAGE, "https://x.github.io/"], expected: "y.github.io" }).thirdParty, true);
+  assert.equal(frameDecision({ frames: [PAGE], expected: "vendor.net" }).ok, false, "the page's own document never takes another site's secret");
+});
+
+test("frameLoginPlan: both steps, two-step, third party, sign-up refused, never a guess", () => {
+  const u = user([PAGE, SAME]), p = pass([PAGE, SAME]);
+  const both = frameLoginPlan([u, p, btn("Continue", [PAGE, SAME])], {});
+  assert.deepEqual([both.step, both.user, both.password, both.thirdParty], ["both", u, p, false]);
+  assert.equal(frameLoginPlan([user([PAGE, OTHER])], {}).step, "username");
+  assert.equal(frameLoginPlan([pass([PAGE, OTHER])], {}).thirdParty, true);
+  assert.equal(frameLoginPlan([user([PAGE]), pass([PAGE])], {}).step, "both", "shadow DOM in the page itself");
+  assert.match(frameLoginPlan([user([PAGE, SAME]), pass([PAGE, SAME]), pass([PAGE, SAME])], {}).reason, /sign-up/);
+  assert.match(frameLoginPlan([user([PAGE, "http://a.net/"])], {}).reason, /cannot be verified/);
+  assert.match(frameLoginPlan([pass([PAGE, OTHER]), pass([PAGE, "https://other.org/f"])], {}).reason, /several frames of other sites.*id\.vendor\.net.*other\.org/);
+  assert.equal(frameLoginPlan([pass([PAGE, OTHER]), pass([PAGE, "https://other.org/f"])], { expected: "other.org" }).host, "other.org");
+  assert.equal(frameLoginPlan([pass([PAGE, OTHER]), pass([PAGE, SAME])], {}).host, "login.example.com", "the page's site is preferred");
+  assert.equal(frameLoginPlan([row("Search", [PAGE]), pass([PAGE, OTHER])], {}).host, "id.vendor.net", "a password outweighs a lone text box");
+});
+
+test("pickFrameField: by label; a password only into a password field; the expected site first", () => {
+  const rows = [user([PAGE, SAME]), pass([PAGE, OTHER]), pass([PAGE, SAME])];
+  assert.equal(pickFrameField(rows, { text: "password", secure: true }).row, rows[2]);
+  assert.equal(pickFrameField(rows, { expected: "vendor.net", text: "password", secure: true }).row, rows[1]);
+  assert.equal(pickFrameField(rows, { expected: "any", text: "account" }).row, rows[0]);
+  assert.match(pickFrameField(rows, { text: "account", secure: true }).reason, /no password field/);
+  assert.match(pickFrameField([pass([PAGE, "http://a.net/"])], { text: "password" }).reason, /not https|cannot be verified/);
+});
+
+test("pickFrameBoxes: N boxes from the named one, or the one document that has exactly N", () => {
+  const boxes = [1, 2, 3, 4, 5, 6].map((i) => row("Digit " + i, [PAGE, OTHER]));
+  const rows = [row("Search", [PAGE]), ...boxes];
+  assert.deepEqual(pickFrameBoxes(rows, { boxes: 6, text: "Digit 1" }).rows, boxes);
+  assert.deepEqual(pickFrameBoxes(rows, { boxes: 6 }).rows, boxes);
+  assert.equal(pickFrameBoxes(rows, { boxes: 6, text: "Digit 2" }).ok, false);
+  assert.equal(pickFrameBoxes(rows, { boxes: 4 }).ok, false);
+});
+
+test("buttons and controls: one button or none; a click goes by the named site, in any frame", () => {
+  const rows = [btn("Sign in", [PAGE, SAME]), btn("Sign in", [PAGE, OTHER]), btn("Đăng nhập", [PAGE])];
+  assert.equal(pickFrameButton(rows, [PAGE, OTHER]), rows[1]);
+  assert.equal(pickFrameButton(rows, [PAGE]), rows[2], "Vietnamese sign-in label");
+  assert.equal(pickFrameButton([...rows, btn("Continue", [PAGE, OTHER])], [PAGE, OTHER]), null);
+  assert.equal(pickFrameControl(rows, { expected: "vendor.net", text: "sign in" }).row, rows[1]);
+  assert.equal(pickFrameControl(rows, { expected: "evil.org", text: "sign in" }).ok, false);
+});
+
+test("what is read out: only the tab's own tree, no field contents, no query", () => {
+  const rows = [row("x", [PAGE]), row("y", ["https://else.org/"]), row("Hello", [PAGE, OTHER + "?token=abc"], "AXStaticText"), user([PAGE, OTHER + "?token=abc"])];
+  assert.equal(rowsOfPage(rows, PAGE).length, 3);
+  assert.doesNotMatch(JSON.stringify([frameElements(rows), frameText(rows)]), /token=abc/);
+  assert.equal(frameText(rows)[0].text, "Hello");
+});
+
+test("approvalCommand: the owner reads the frame's origin, and the command stays within the hub's limits", () => {
+  const decision = frameDecision({ frames: [PAGE, OTHER + "?t=1"] });
+  const c = approvalCommand({ decision, what: "Types it into\nrm -rf /", argv: ["/usr/bin/node", "/a b/it's.mjs", "/tmp/s"] });
+  const lines = c.split("\n");
+  assert.equal(lines.length, 4);
+  assert.ok(lines.slice(0, 3).every((l) => l.startsWith("# ")), c);
+  assert.match(lines[0], /from https:\/\/id\.vendor\.net$/);
+  assert.match(lines[2], /WARNING/);
+  assert.equal(lines[3], "'/usr/bin/node' '/a b/it'\\''s.mjs' '/tmp/s'");
+});
+
+test("approvedAnswer: only a yes", () => {
+  for (const v of ["ok", " OK ", "yes", "Đồng ý"]) assert.ok(approvedAnswer(v), v);
+  for (const v of ["", "no", "okay then", null]) assert.ok(!approvedAnswer(v), String(v));
+});
+
+test("main-page fill is pinned to the probed document: another tab or page gets nothing", () => {
+  const js = loginFillJs({ host: "a.com", protocol: "https:", step: "both", formAction: null, user: "u", password: "p", pin: "abc" });
+  assert.match(js, /^if\(window\.__smcpPin!=="abc"\)throw/);
+});
+
+test("screenIsLocked: the ioreg flag only; the locked dialog answer never reads as 'no dialog'", () => {
+  assert.equal(screenIsLocked('"IOConsoleUsers" = ({"CGSSessionScreenIsLocked"=Yes})'), true);
+  assert.equal(screenIsLocked('"IOConsoleUsers" = ({"kCGSSessionOnConsoleKey"=Yes})'), false);
+  assert.ok(!DIALOG_LOCKED.startsWith("No dialog"));
 });

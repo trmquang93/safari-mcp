@@ -11,7 +11,9 @@ import { homedir } from "node:os";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const client = new Client({ name: "smoke", version: "0" });
-await client.connect(new StdioClientTransport({ command: "node", args: [join(here, "../server.mjs")], env: { ...process.env } }));
+// a window of this run's own, whose id the background check below needs
+const agentFile = process.env.SAFARI_MCP_AGENT_FILE || join(mkdtempSync(join(tmpdir(), "smcp-smoke-")), "agent");
+await client.connect(new StdioClientTransport({ command: "node", args: [join(here, "../server.mjs")], env: { ...process.env, SAFARI_MCP_AGENT_FILE: agentFile } }));
 const call = async (name, args = {}) => {
   const r = await client.callTool({ name, arguments: args });
   const t = r.content.find((c) => c.type === "text")?.text ?? "";
@@ -44,7 +46,6 @@ on run argv
   end tell
   return out
 end run`;
-const agentFile = process.env.SAFARI_MCP_AGENT_FILE || join(homedir(), ".local/share/safari-mcp/agent-window"); // set it to run in a window of its own
 const snap = () => {
   let id = "0"; try { id = readFileSync(agentFile, "utf8").trim() || "0"; } catch {}
   return execFileSync("osascript", ["-", id], { input: SNAP }).toString();

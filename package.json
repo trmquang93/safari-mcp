@@ -13,7 +13,8 @@
     "smoke:keychain": "node test/keychain-smoke.mjs",
     "smoke": "node test/smoke.mjs",
     "smoke:editor": "node test/editor-smoke.mjs",
-    "smoke:screen": "node test/screen-smoke.mjs"
+    "smoke:screen": "node test/screen-smoke.mjs",
+    "smoke:frames": "node test/frames-smoke.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",

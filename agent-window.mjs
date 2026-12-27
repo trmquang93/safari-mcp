@@ -8,15 +8,19 @@ import { existsSync, readFileSync, writeFileSync, rmSync, statSync, openSync, cl
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { USER_AWAY_SECONDS } from "./lib.mjs";
+import { AX_LOCKED, USER_AWAY_SECONDS, screenIsLocked } from "./lib.mjs";
 
-export const AGENT_FILE = process.env.SAFARI_MCP_AGENT_FILE || join(homedir(), ".local/share/safari-mcp/agent-window"); // the env override lets tests use a window of their own
-const SCREEN = AGENT_FILE + ".screen";         // {pid, display_id, x, y, width, height} of our virtual screen
-const LEASE = AGENT_FILE + ".screen-lease";    // the screen's process exits when the keeper stops touching this
+// Each server has an agent window of its own (two sessions typing into one window hit each other's tabs): its state is filed under the
+// server's pid. The virtual screen and the lock are shared by the servers. The env overrides let tests keep their state apart.
+const BASE = join(homedir(), ".local/share/safari-mcp");
+const AGENTS = process.env.SAFARI_MCP_AGENTS_DIR || join(BASE, "agents");
+export const AGENT_FILE = process.env.SAFARI_MCP_AGENT_FILE || join(AGENTS, String(process.pid));
+const SCREEN = join(dirname(AGENT_FILE), "screen");       // {pid, display_id, x, y, width, height} of our virtual screen
+const LEASE = join(dirname(AGENT_FILE), "screen-lease");  // the screen's process exits when the keepers stop touching this
 const AWAY = AGENT_FILE + ".away";             // {wid, pid, safari, bounds, miniaturized} while the window is on the virtual screen
 const USED = AGENT_FILE + ".used";             // touched by every use of the window; the keeper reads its age
 const KEEPER = AGENT_FILE + ".cleaner";        // pid of the keeper
-const LOCK = AGENT_FILE + ".lock";
+const LOCK = join(dirname(AGENT_FILE), "lock");
 const CREATED = AGENT_FILE + ".created";       // {wid, safari} of the window a server opened: only that one is ever closed
 const WAITING = AGENT_FILE + ".waiting";       // {wid} while the user has a step to do in the window: it stays where it is
 const userFile = (pid) => AGENT_FILE + ".use-" + pid; // one per server process that uses the window
@@ -45,6 +49,9 @@ export async function userIdleSeconds() {
   const m = /"HIDIdleTime" = (\d+)/.exec((await run("ioreg", ["-c", "IOHIDSystem", "-d", "4"])).out);
   return m ? Number(m[1]) / 1e9 : NaN;
 }
+export async function screenLocked() {
+  return screenIsLocked((await run("ioreg", ["-n", "Root", "-d1"])).out);
+}
 export async function safariIsFrontmost() {
   const asn = (await run("lsappinfo", ["front"])).out;
   const info = await run("lsappinfo", ["info", "-only", "bundleID", asn]);
@@ -70,9 +77,10 @@ const readJson = (f) => { try { return JSON.parse(readFileSync(f, "utf8")); } ca
 const readText = (f) => { try { return readFileSync(f, "utf8").trim(); } catch { return ""; } };
 const minutesSince = (f) => { try { return (Date.now() - statSync(f).mtimeMs) / 60000; } catch { return Infinity; } };
 const alive = (pid) => { try { process.kill(Number(pid), 0); return true; } catch { return false; } };
-/** Several servers share one agent window: only one of them may create the screen or move the window at a time. */
+/** Several servers share the screen and Safari's keyboard focus: only one at a time creates, moves or types. */
 async function locked(fn) {
-  for (let i = 0; i < 40; i++) {
+  mkdirSync(dirname(LOCK), { recursive: true });
+  for (let i = 0; i < 160; i++) {
     let fd;
     try { fd = openSync(LOCK, "wx"); } catch {
       try { if (Date.now() - statSync(LOCK).mtimeMs > 30000) rmSync(LOCK, { force: true }); } catch {}
@@ -138,7 +146,13 @@ async function createScreen() {
   writeFileSync(SCREEN, JSON.stringify(screen));
   return screen;
 }
+/** Another server's window is on the shared screen. */
+const otherAway = () => readdirSync(dirname(AGENT_FILE)).some((n) => {
+  const f = join(dirname(AGENT_FILE), n);
+  return n.endsWith(".away") && f !== AWAY && alive(readJson(f).pid);
+});
 async function removeScreen() {
+  if (otherAway()) return;
   const s = await liveScreen();
   if (s) { try { process.kill(s.pid); } catch {} }
   rmSync(SCREEN, { force: true });
@@ -201,7 +215,7 @@ export async function bringToNewScreen(wid) {
 function startKeeper() {
   const pid = Number(readJson(KEEPER).pid);
   if (pid && alive(pid)) return;
-  const k = spawn(process.execPath, [fileURLToPath(import.meta.url), "keeper"], { detached: true, stdio: "ignore" });
+  const k = spawn(process.execPath, [fileURLToPath(import.meta.url), "keeper"], { detached: true, stdio: "ignore", env: { ...process.env, SAFARI_MCP_AGENT_FILE: AGENT_FILE } });
   writeFileSync(KEEPER, JSON.stringify({ pid: k.pid }));
   k.unref();
 }
@@ -289,7 +303,8 @@ export async function release() {
 export async function sendKeysInBackground(wid, presses) {
   if (await safariIsFrontmost()) return { sent: false, why: "Safari is the frontmost app" };
   const specs = presses.map(({ code, modifiers, char }) => [code, ...modifiers].join("+") + (char ? "=" + char : ""));
-  const r = await run(await helper(), ["keys", await safariPid(), String(wid), ...specs], "", 60000);
+  const bin = await helper(), pid = await safariPid();
+  const r = await locked(() => run(bin, ["keys", pid, String(wid), ...specs], "", 25000));
   if (r.code === 2) return { sent: false, why: r.err };
   if (r.code !== 0) throw new Error("Real keystrokes: " + (r.err || "the helper failed part way"));
   return { sent: true };
@@ -300,6 +315,7 @@ async function keeper() {
   const normal = Math.max(2, Math.min(30, Math.min(SCREEN_IDLE_MINUTES, CLOSE_IDLE_MINUTES) * 20));
   for (;;) {
     await sleep((existsSync(SCREEN) ? Math.min(5, normal) : normal) * 1000);
+    if (!existsSync(dirname(AGENT_FILE))) return; // its whole folder is gone (a temporary one): nothing left to look after
     try {
       if (existsSync(SCREEN)) writeFileSync(LEASE, "");
       const wid = readText(AGENT_FILE);
@@ -310,10 +326,55 @@ async function keeper() {
       const orphaned = !otherUsers().length && !readdirSync(dirname(AGENT_FILE)).some((n) => n.startsWith(basename(AGENT_FILE) + ".use-"));
       if (ours && (orphaned || (minutesSince(USED) >= CLOSE_IDLE_MINUTES && !isWaiting(wid)))) await closeAgentWindow();
       await locked(async () => { if (!existsSync(AWAY) && existsSync(SCREEN)) await removeScreen(); });
-      if (!existsSync(SCREEN) && !existsSync(AWAY) && !(readText(AGENT_FILE) && existsSync(CREATED))) break;
+      if (!existsSync(AWAY) && !(readText(AGENT_FILE) && existsSync(CREATED))) break;
     } catch {} // try again next tick
   }
   rmSync(KEEPER, { force: true });
+  // a server that is gone leaves nothing behind
+  if (!readdirSync(dirname(AGENT_FILE)).some((n) => n.startsWith(basename(AGENT_FILE) + ".use-"))) forget();
+}
+
+const forget = () => { for (const f of [AGENT_FILE, USED, CREATED, WAITING, AWAY, KEEPER]) rmSync(f, { force: true }); };
+/** At start: whatever is filed under this pid is a dead server's. */
+export function forgetStale() {
+  if (!process.env.SAFARI_MCP_AGENT_FILE) forget();
+}
+
+/** Window ids of the other running servers' agent windows (and of the single window of an older version). */
+export function otherAgentWindows() {
+  let names = [];
+  try { names = readdirSync(AGENTS); } catch {}
+  const ids = names.filter((n) => /^\d+$/.test(n) && Number(n) !== process.pid && alive(n)).map((n) => readText(join(AGENTS, n)));
+  ids.push(readText(join(BASE, "agent-window")));
+  const own = readText(AGENT_FILE);
+  return [...new Set(ids)].filter((id) => /^\d+$/.test(id) && id !== own);
+}
+
+/**
+ * The accessibility tree of a window's current tab, frames of other origins included (vscreen ax): {rows, request, close}.
+ * The same process holds the listed elements, so request() acts on exactly the element that was checked. Values go on stdin.
+ */
+export async function openAx(wid) {
+  const p = spawn(await helper(), ["ax", await safariPid(), String(wid)], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "", err = "", ended = false, wake = () => {};
+  const timer = setTimeout(() => p.kill(), 60000);
+  p.stdout.on("data", (d) => { out += d; wake(); });
+  p.stderr.on("data", (d) => (err += d));
+  p.stdin.on("error", () => {});
+  p.on("error", (e) => { err += e.message; ended = true; wake(); });
+  p.on("close", () => { ended = true; clearTimeout(timer); wake(); });
+  const next = async () => {
+    while (!out.includes("\n")) {
+      if (ended) throw new Error((await screenLocked()) ? AX_LOCKED : "accessibility helper: " + (err.trim() || "ended without an answer"));
+      await new Promise((r) => (wake = r));
+    }
+    const at = out.indexOf("\n"), line = out.slice(0, at);
+    out = out.slice(at + 1);
+    return JSON.parse(line);
+  };
+  const close = () => p.stdin.end();
+  const { elements } = await next();
+  return { rows: elements, close, request: (q) => { p.stdin.write(JSON.stringify(q) + "\n"); return next(); } };
 }
 
 if (process.argv[2] === "keeper" && process.argv[1] === fileURLToPath(import.meta.url)) await keeper();

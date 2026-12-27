@@ -172,6 +172,16 @@ var H={
   if(o.text){var t=String(o.text).toLowerCase();list=list.filter(function(e){var l=H.label(e).toLowerCase();return o.exact?l===t:l.indexOf(t)>-1})}
   return list},
  find:function(o){return H.all(o)[(o.nth||1)-1]||null},
+ disabled:function(e){return !!(e.closest&&(e.closest(':disabled')))},
+ /** What a real click would have to know and a synthetic one hides. */
+ doubts:function(e){var d=[];
+  if(e.closest('[aria-disabled=true]'))d.push('it is marked aria-disabled');
+  var r=e.getBoundingClientRect(),t=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+  if(r.width&&r.height&&t&&!e.contains(t)&&!t.contains(e)&&!(t.closest('label')&&t.closest('label').control===e))d.push(H.desc(t)+' is on top of it');
+  return d},
+ /** Starts watching for the page's reaction to a click; REACTED_JS reads it. */
+ watch:function(){var w=window.__smcpFx={n:0,href:location.href};
+  w.mo=new MutationObserver(function(l){w.n+=l.length});w.mo.observe(document,{subtree:true,childList:true,attributes:true,characterData:true})},
  desc:function(e){return e?(e.tagName.toLowerCase()+(e.id?'#'+e.id:'')+' "'+H.label(e)+'"'):null},
  tap:function(e,o){o=o||{};if(o.x===undefined)e.scrollIntoView({block:'center',inline:'center'});e.focus&&e.focus({preventScroll:true});
   var r=e.getBoundingClientRect(),x=o.x!==undefined?o.x:r.left+r.width/2,y=o.y!==undefined?o.y:r.top+r.height/2;
@@ -225,6 +235,10 @@ export function wrapJsAsync(code, id) {
 
 export const pollJs = (id) => `(function(){var r=(window.__smcp||{})[${JSON.stringify(id)}];if(!r)return JSON.stringify({ok:true,v:{pending:true}});` +
   `delete window.__smcp[${JSON.stringify(id)}];return JSON.stringify({ok:true,v:{done:true,r:r}})})()`;
+
+/** After H.watch and a click: false only when the same document shows no change at all (gone or navigated counts as a reaction). */
+export const REACTED_JS = "var w=window.__smcpFx;if(!w)return true;w.n+=w.mo.takeRecords().length;w.mo.disconnect();delete window.__smcpFx;return w.n>0||location.href!==w.href";
+export const NO_REACTION_NOTE = "the page showed no change within 0.5s (no DOM change or navigation): it may have ignored the click (an untrusted synthetic click, or a window Safari is not painting). Verify before relying on it";
 
 /** Code that needs the async path: contains an `await`. */
 export const needsAsync = (code) => /\bawait\b/.test(code);
@@ -547,7 +561,8 @@ function dsc(e){return e?e.tagName.toLowerCase()+'[type='+(e.getAttribute('type'
 /** Read-only look at the page: where it is, which login step it shows, where the form posts. No values. */
 export const LOGIN_PROBE_JS = LOGIN_FIELDS_JS +
   "var newPw=!!pw&&/new-password/.test(pw.getAttribute('autocomplete')||'');" +
-  "return {href:location.href,step:step,passwordFields:pws.length,newPassword:newPw,formAction:formAction,userField:dsc(uf),passwordField:dsc(pw)}";
+  "window.__smcpPin=window.__smcpPin||Math.random().toString(36).slice(2)+Date.now().toString(36);" +
+  "return {href:location.href,pin:window.__smcpPin,frames:document.querySelectorAll('iframe,frame').length,step:step,passwordFields:pws.length,newPassword:newPw,formAction:formAction,userField:dsc(uf),passwordField:dsc(pw)}";
 const SUBMIT_JS =
   "var btn=null;" +
   "if(form){btn=[].slice.call(form.querySelectorAll('button,input[type=submit]')).filter(function(b){return H.vis(b)&&!b.disabled&&(b.type||'submit')==='submit'})[0]||null}" +
@@ -556,8 +571,8 @@ const SUBMIT_JS =
   "else if(form&&form.requestSubmit){setTimeout(function(){form.requestSubmit()},150);sub='form'}" +
   "else if(last){setTimeout(function(){H.key(last,'Enter')},150);sub='enter'}";
 /** Fill: re-finds the fields, checks the page is still the probed one, sets values (native setter + events), optionally submits. Returns which steps were filled; never a value. */
-export function loginFillJs({ host, protocol, step, formAction, user, password, submit }) {
-  return LOGIN_FIELDS_JS +
+export function loginFillJs({ host, protocol, step, formAction, user, password, submit, pin }) {
+  return (pin ? "if(window.__smcpPin!==" + JSON.stringify(pin) + ")throw new Error('this is not the tab (or page) that was checked; nothing was filled');" : "") + LOGIN_FIELDS_JS +
     "var X={host:" + JSON.stringify(host) + ",proto:" + JSON.stringify(protocol) + ",step:" + JSON.stringify(step) + ",action:" + JSON.stringify(formAction) + ",user:" + JSON.stringify(user ?? null) + ",pw:" + (password === null || password === undefined ? "null" : asciiJs(password)) + "};" +
     "if(location.hostname.toLowerCase()!==X.host||location.protocol!==X.proto)throw new Error('the page changed (now '+location.hostname+'); nothing was filled');" +
     "if(String(formAction)!==String(X.action)||step!==X.step)throw new Error('the login form changed; nothing was filled');" +
@@ -568,6 +583,162 @@ export function loginFillJs({ host, protocol, step, formAction, user, password, 
     (submit ? SUBMIT_JS : "") +
     "X=null;return {filled:done,submitted:sub}";
 }
+
+// ---------- fields page script cannot reach: other origins' frames and shadow DOM (read through accessibility, `vscreen ax`) ----------
+// A row is {i, role, subrole, label, frames}; frames = [the page's URL, ..., the URL of the document that holds the element].
+// Nothing here knows any site: what is expected comes from the call or the saved login.
+export const sameUrl = (a, b) => { try { return new URL(a).href === new URL(b).href; } catch { return false; } };
+/** The rows of the tab whose page is href: anything else in the window's tree is not the tab that was looked at. */
+export const rowsOfPage = (rows, href) => rows.filter((e) => sameUrl(e.frames[0], href));
+export const inFrame = (e) => e.frames.length > 1;
+export const originOf = (url) => { try { const u = new URL(url); return u.origin === "null" ? u.protocol : u.origin; } catch { return "(unreadable)"; } };
+/** origin + path of a document: a query can hold tokens. */
+export const frameName = (url) => { try { return originOf(url) + new URL(url).pathname; } catch { return "(unreadable)"; } };
+export const framesKey = (frames) => frames.join("\n");
+const framesSeen = (rows) => {
+  const names = [...new Set(rows.filter(inFrame).map((e) => frameName(e.frames.at(-1))))];
+  return names.length ? "frames on this page: " + names.slice(0, 5).join(", ") : "no frame content is readable on this page";
+};
+const wantedHost = (expected, fallback) => (!expected || expected === "any" ? fallback : hostOf(expected));
+
+/**
+ * Whether a secret may go into the document that holds an element, and what the owner must be told. Refused: a page or holder that is
+ * not https, or an unverifiable one (about:, data:, …). thirdParty: the holder is another site than the page or than expected, so the
+ * owner approves that origin first.
+ */
+export function frameDecision({ frames, expected, allowLocalhost = false }) {
+  if (!frames?.length) return { ok: false, reason: "the element's document is unknown" };
+  const top = pageDestinationDecision({ pageUrl: frames[0], allowLocalhost });
+  if (!top.ok) return top;
+  const holder = pageDestinationDecision({ pageUrl: frames.at(-1), allowLocalhost });
+  if (!holder.ok) return { ok: false, reason: "the frame cannot be verified: " + holder.reason };
+  // a wrapper in between may be about:blank (it takes its parent's origin), never plain http
+  const wrapper = frames.slice(1, -1).find((u) => !String(u).startsWith("about:") && !pageDestinationDecision({ pageUrl: u, allowLocalhost }).ok);
+  if (wrapper) return { ok: false, reason: "a frame around the field is not https: " + originOf(wrapper) };
+  const want = wantedHost(expected, top.pageHost);
+  if (!want) return { ok: false, reason: "the expected site is not a host or URL" };
+  if (frames.length === 1 && siteKey(want) !== siteKey(top.pageHost)) return { ok: false, reason: "site " + want + " is not the page's site " + top.pageHost };
+  const thirdParty = siteKey(holder.pageHost) !== siteKey(top.pageHost) || siteKey(holder.pageHost) !== siteKey(want);
+  return { ok: true, host: holder.pageHost, pageHost: top.pageHost, origin: originOf(frames.at(-1)), pageOrigin: originOf(frames[0]), frameUrl: frames.at(-1), thirdParty };
+}
+const isFrameField = (e) => e.role === "AXTextField" || e.role === "AXTextArea" || e.role === "AXComboBox";
+export const isSecureRow = (e) => e.subrole === "AXSecureTextField";
+const labelHas = (e, text) => e.label.toLowerCase().includes(String(text).toLowerCase());
+
+/** {e, d}: the fields that may take a secret, those of the expected site first choice. why: why others were refused. */
+function candidates(rows, { expected, allowLocalhost }, keep) {
+  const found = rows.filter((e) => isFrameField(e) && keep(e)).map((e) => ({ e, d: frameDecision({ frames: e.frames, expected, allowLocalhost }) }));
+  const ok = found.filter((c) => c.d.ok);
+  const of = ok.filter((c) => siteKey(c.d.host) === siteKey(wantedHost(expected, c.d.pageHost)));
+  return { list: of.length ? of : ok, expectedSite: of.length > 0, why: found.find((c) => !c.d.ok)?.d.reason };
+}
+const otherOrigins = (list) => [...new Set(list.map((c) => c.d.origin))];
+const AMBIGUOUS = (list) => "several frames of other sites match (" + otherOrigins(list).join(", ") + "); name one as the expected site";
+
+/** The field whose label contains text; secure: only a password field will do. */
+export function pickFrameField(rows, { expected, text, nth = 1, secure = false, allowLocalhost = false }) {
+  const c = candidates(rows, { expected, allowLocalhost }, (e) => labelHas(e, text) && (!secure || isSecureRow(e)));
+  if (!c.expectedSite && otherOrigins(c.list).length > 1) return { ok: false, reason: AMBIGUOUS(c.list) };
+  const hit = c.list[nth - 1];
+  if (hit) return { ok: true, row: hit.e, ...hit.d };
+  const fields = rows.filter(isFrameField);
+  return { ok: false, reason: c.why || "no " + (secure ? "password " : "") + "field labelled " + JSON.stringify(text) + "; " +
+    (fields.length ? "fields seen: " + fields.map((e) => JSON.stringify(e.label) + (isSecureRow(e) ? " (password)" : "")).slice(0, 8).join(", ") : framesSeen(rows)) };
+}
+
+/** Split one-time-code boxes: `boxes` fields in a row of one document, from the one labelled text; without text, a document with exactly that many fields. */
+export function pickFrameBoxes(rows, { expected, text, boxes, allowLocalhost = false }) {
+  const fields = rows.filter(isFrameField);
+  const sameDocument = (row) => fields.filter((e) => framesKey(e.frames) === framesKey(row.frames));
+  if (text) {
+    const first = pickFrameField(rows, { expected, text, allowLocalhost });
+    if (!first.ok) return first;
+    const all = sameDocument(first.row), run = all.slice(all.indexOf(first.row), all.indexOf(first.row) + boxes);
+    return run.length === boxes ? { ...first, rows: run } : { ok: false, reason: "only " + run.length + " field(s) from the one labelled " + JSON.stringify(text) + ", not " + boxes };
+  }
+  const c = candidates(rows, { expected, allowLocalhost }, (e) => sameDocument(e).length === boxes);
+  const documents = new Set(c.list.map((x) => framesKey(x.e.frames)));
+  if (documents.size !== 1) return { ok: false, reason: documents.size ? "several documents have " + boxes + " fields; name the first box with text" : c.why || "no document has exactly " + boxes + " fields; name the first box with text" };
+  return { ok: true, row: c.list[0].e, rows: c.list.map((x) => x.e), ...c.list[0].d };
+}
+
+const ACCOUNT_LABEL = /user|log.?in|sign.?in|e-?mail|account|phone|mobile|identifier|\bid\b|tài khoản|đăng nhập|điện thoại/i;
+/** The sign-in step shown where page script cannot reach: {ok, step: username|password|both, user, password, frames, frameUrl, host, thirdParty}. */
+export function frameLoginPlan(rows, { expected, allowLocalhost = false }) {
+  const documents = new Map();
+  for (const e of rows.filter(isFrameField)) {
+    const k = framesKey(e.frames);
+    documents.set(k, [...(documents.get(k) || []), e]);
+  }
+  let plans = [], why = "";
+  for (const fields of documents.values()) {
+    const d = frameDecision({ frames: fields[0].frames, expected, allowLocalhost });
+    const secure = fields.filter(isSecureRow);
+    if (secure.length > 1 || secure.some((e) => /\b(new|create|choose|confirm|repeat)\b/i.test(e.label))) { why ||= "a frame shows a sign-up or change-password form, not a sign-in form"; continue; }
+    const password = secure[0] || null;
+    const texts = fields.filter((e) => e.role === "AXTextField" && !isSecureRow(e) && (!password || e.i < password.i));
+    const hinted = texts.filter((e) => ACCOUNT_LABEL.test(e.label));
+    const user = password ? (hinted.length ? hinted : texts).at(-1) || null : hinted[0] || (texts.length === 1 ? texts[0] : null);
+    if (!user && !password) continue;
+    if (!d.ok) { why ||= d.reason; continue; }
+    plans.push({ e: fields[0], d, step: user && password ? "both" : password ? "password" : "username", user, password, frames: fields[0].frames });
+  }
+  // a password field says "sign in" more surely than a lone text box (a search or newsletter field)
+  if (plans.some((p) => p.password)) plans = plans.filter((p) => p.password);
+  const of = plans.filter((p) => siteKey(p.d.host) === siteKey(wantedHost(expected, p.d.pageHost)));
+  if (of.length) plans = of;
+  if (!plans.length) return { ok: false, reason: why || "no sign-in field found; " + framesSeen(rows) };
+  if (plans.length > 1) return { ok: false, reason: of.length ? "several frames show sign-in fields; refusing to guess" : AMBIGUOUS(plans) };
+  const [{ e, d, ...plan }] = plans;
+  return { ok: true, ...plan, ...d };
+}
+
+const PRESSABLE = new Set(["AXButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXPopUpButton"]);
+const SIGN_IN_LABEL = /^(sign in|log in|login|continue|next|submit|verify|đăng nhập|tiếp tục)(?![\p{L}])/iu;
+/** The button of one document: by its text, or (no text) its sign-in button. null when none or more than one could be meant. */
+export function pickFrameButton(rows, frames, text) {
+  const buttons = rows.filter((e) => e.role === "AXButton" && framesKey(e.frames) === framesKey(frames));
+  if (text === undefined) { const l = buttons.filter((e) => SIGN_IN_LABEL.test(e.label)); return l.length === 1 ? l[0] : null; }
+  const exact = buttons.filter((e) => e.label.toLowerCase() === String(text).toLowerCase());
+  const l = exact.length ? exact : buttons.filter((e) => labelHas(e, text));
+  return l.length === 1 ? l[0] : null;
+}
+/** The nth control labelled text in a document of the named site (a click hands nothing over, so any protocol). */
+export function pickFrameControl(rows, { expected, text, nth = 1, exact = false }) {
+  const want = String(text).toLowerCase(), site = siteKey(hostOf(expected));
+  const row = rows.filter((e) => (PRESSABLE.has(e.role) || isFrameField(e)) && site && siteKey(hostOf(e.frames.at(-1))) === site)
+    .filter((e) => (exact ? e.label.toLowerCase() === want : labelHas(e, text)))[nth - 1];
+  return row ? { ok: true, row } : { ok: false, reason: "no control labelled " + JSON.stringify(text) + " in a document of " + (hostOf(expected) || "(invalid site)") + "; " + framesSeen(rows) };
+}
+/** Controls for safari_elements, frames first. Field contents are never in the rows. */
+export const frameElements = (rows) => rows.filter((e) => e.role !== "AXStaticText" && e.role !== "AXHeading")
+  .sort((a, b) => Number(inFrame(b)) - Number(inFrame(a)))
+  .map((e) => ({ role: e.role.slice(2), label: e.label, password: isSecureRow(e) || undefined, frame: frameName(e.frames.at(-1)), page: inFrame(e) ? undefined : true }));
+/** Visible text of every frame for safari_read. */
+export function frameText(rows) {
+  const by = new Map();
+  for (const e of rows.filter(inFrame)) {
+    if (isFrameField(e) || !e.label) continue;
+    const k = frameName(e.frames.at(-1));
+    by.set(k, [...(by.get(k) || []), e.label]);
+  }
+  return [...by].map(([frame, lines]) => ({ frame, text: lines.join("\n") }));
+}
+/** One argument for /bin/sh -c. */
+export const shQuote = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+/**
+ * The command the hub shows the owner before it asks: the comment lines are what they approve (origins from the browser, never words
+ * from the page), then frame-put.mjs, which only hands the typed value back.
+ */
+export function approvalCommand({ decision, what, argv }) {
+  const lines = [
+    what + " the frame from " + decision.origin,
+    "on the page " + decision.pageOrigin,
+    ...(decision.thirdParty ? ["WARNING: that frame is another site than the one expected"] : []),
+  ];
+  return [...lines.map((l) => "# " + l.replace(/[^\P{C}]|[\r\n\u2028\u2029]/gu, "")), argv.map(shQuote).join(" ")].join("\n");
+}
+export const approvedAnswer = (v) => /^\s*(ok|yes|có|đồng ý)\s*$/i.test(String(v ?? ""));
 
 // ---------- focus: nothing may raise Safari or take the keyboard while the user is at the Mac ----------
 /** Seconds without keyboard/mouse input before the user counts as away. */
@@ -604,6 +775,12 @@ export function backgroundPresses(key, modifiers, repeat) {
   const n = Math.max(1, Math.min(50, repeat | 0));
   return Array.from({ length: n }, () => one).flat();
 }
+
+// ---------- the locked screen ----------
+/** From `ioreg -n Root -d1`. */
+export const screenIsLocked = (ioreg) => /"CGSSessionScreenIsLocked"\s*=\s*Yes/.test(String(ioreg));
+export const AX_LOCKED = "The Mac's screen is locked: frames and shadow roots are reached through the accessibility tree, which Safari does not give out until it is unlocked. Nothing was typed or clicked. Only the user can unlock it.";
+export const DIALOG_LOCKED = "The Mac's screen is locked: Safari's dialogs cannot be seen or pressed until it is unlocked, so one may well be open and blocking. Only the user can unlock it; then call safari_dialog again.";
 
 // ---------- steps only the user can do ----------
 /** Page-side: whether the page shows a field for a password, a one-time code or a username. */

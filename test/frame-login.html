@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>sign in</title>
+<div id="root"></div>
+<script>
+  // ?mode=both (default) | two (username, then password) | shadow (the form in a closed shadow root) | otp (six one-character boxes)
+  var mode = new URLSearchParams(location.search).get('mode') || 'both';
+  var st = { user: '', pass: 0, passHash: 0, code: 0, codeHash: 0, inputs: 0, passInputs: 0, clicks: 0, step: 1 };
+  function hash(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return h; }
+  var root = document.getElementById('root');
+  if (mode === 'shadow') root = root.attachShadow({ mode: 'closed' });
+  var $ = function (id) { return root.querySelector('#' + id); };
+  function tell() {
+    var u = $('user'), p = $('pass'), c = [].map.call(root.querySelectorAll('.box'), function (b) { return b.value; }).join('');
+    if (u) st.user = u.value;
+    if (p) { st.pass = p.value.length; st.passHash = hash(p.value); }
+    st.code = c.length; st.codeHash = hash(c);
+    window.__frame = JSON.parse(JSON.stringify(st)); if (parent !== window) parent.postMessage(st, '*');
+  }
+  var userField = '<p><label>Email or account<input id="user" type="text" autocomplete="username"></label></p>';
+  var passField = '<p><label>Password<input id="pass" type="password" autocomplete="current-password"></label></p>';
+  var button = function (t) { return '<p><button type="button" id="next">' + t + '</button></p>'; };
+  var form = document.createElement('div');
+  if (mode === 'otp') {
+    var html = '<p>Enter the code</p>';
+    for (var i = 1; i <= 6; i++) html += '<input class="box" maxlength="1" size="1" inputmode="numeric" aria-label="Digit ' + i + '">';
+    form.innerHTML = html + button('Verify');
+  } else form.innerHTML = userField + (mode === 'two' ? button('Continue') : passField + button('Continue'));
+  form.insertAdjacentHTML('beforeend', '<p><button type="button" disabled>Publish changes</button> <span role="button" tabindex="0" aria-disabled="true">Greyed</span> <button type="button" id="dead">Dead button</button></p>');
+  root.appendChild(form);
+  root.addEventListener('input', function (e) {
+    st.inputs++;
+    if (e.target.id === 'pass') st.passInputs++;
+    // the usual code widget: the focus moves on by itself
+    if (e.target.className === 'box' && e.target.value && e.target.nextElementSibling && e.target.nextElementSibling.focus) e.target.nextElementSibling.focus();
+    tell();
+  }, true);
+  $('next').onclick = function () {
+    st.clicks++;
+    if (mode === 'two' && st.step === 1) {
+      st.step = 2; st.user = $('user').value;
+      form.querySelector('p').outerHTML = passField; $('next').textContent = 'Sign in';
+    } else $('next').insertAdjacentHTML('afterend', ' <em>pressed</em>');
+    tell();
+  };
+  tell();
+</script>
