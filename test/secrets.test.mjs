@@ -23,9 +23,9 @@ async function hub(reply) {
 test("askHub: sends the destination to the hub and hands back what happened", async () => {
   const h = await hub(() => ({ t: "secret", ok: true, status: "done", host: "example.com", submitted: false }));
   const target = { type: "page", window: 3, tab: 1, selector: "#p" };
-  const r = await askHub({ target, kind: "otp", note: "the code", timeoutSeconds: 30, path: h.path });
+  const r = await askHub({ target, kind: "otp", note: "the code", belongs_to: "my shop account", after: "signs in", timeoutSeconds: 30, path: h.path });
   assert.deepEqual(r, { ok: true, status: "done", host: "example.com", submitted: false });
-  assert.deepEqual(h.asked, [{ t: "secret", kind: "otp", note: "the code", timeout: 30, target }]);
+  assert.deepEqual(h.asked, [{ t: "secret", kind: "otp", note: "the code", belongs_to: "my shop account", after: "signs in", timeout: 30, target }]);
   h.close();
 });
 

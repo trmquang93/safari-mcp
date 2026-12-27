@@ -41,9 +41,9 @@ Goal: sign in, or hand a token to a site, a file or a command, without the secre
 |---|---|---|
 | `keychain_list_logins` | `site?` (host or URL) | `host \| account \| server` per saved login. Never passwords, no macOS prompt. |
 | `keychain_fill_login` | `site?`, `account?`, `submit?` (false), `frame?`, `tab?`, `approvalSeconds?` (60) | `{ok, host, account, step: username\|password\|both, filled[], submitted}`. Two-step logins: fills the step the page shows, call again for the next. Several accounts: `{status:"choose_account", accounts[]}`. |
-| `keychain_save_login` | `server`, `account` | The USER types the password (dialog on the Mac or paired iPhone); the master-agent hub stores it in the login keychain. |
-| `secret_request` | `label`, `kind?` (password\|token\|otp\|text), `target`, `timeoutSeconds?` | Asks the user (Mac dialog and iPhone at once); the hub puts the answer at `target` and does the declared step. Result `{ok, status, …}` (done\|cancelled\|timed_out\|refused\|busy\|failed), never the value or its length. |
-| `run_with_secret` | `label`, `env_name`, `command`, `cwd?`, `timeoutSeconds?`, `waitSeconds?` | The user sees the whole command; if they send the secret, the hub runs it once with `$env_name`. Output is thrown away: `{ok, status, exit_code, timed_out}`. |
+| `keychain_save_login` | `server`, `account`, `belongs_to`, `after` | The USER types the password (dialog on the Mac or paired iPhone); the master-agent hub stores it in the login keychain. |
+| `secret_request` | `label`, `belongs_to`, `after`, `kind?` (password\|token\|otp\|text), `target`, `timeoutSeconds?` | Asks the user (Mac dialog and iPhone at once); the hub puts the answer at `target` and does the declared step. Result `{ok, status, …}` (done\|cancelled\|timed_out\|refused\|busy\|failed), never the value or its length. |
+| `run_with_secret` | `label`, `belongs_to`, `after`, `env_name`, `command`, `cwd?`, `timeoutSeconds?`, `waitSeconds?` | The user sees the whole command; if they send the secret, the hub runs it once with `$env_name`. Output is thrown away: `{ok, status, exit_code, timed_out}`. |
 
 `secret_request` targets (`target.type`): `page` (`selector` or `text`, `tab?`, `submit?` / `click?` / `click_selector?`: https only, the form must post to the same site), `keychain` (`server`, `account`), `file` (`path`, `overwrite?`: mode 600, refused inside a git repo unless gitignored and untracked, never through a symlink). For a command there is `run_with_secret`.
 
@@ -63,6 +63,8 @@ Page script cannot enter another origin's iframe or a closed shadow root, so the
 - The hub types into pages with page script, which cannot enter a frame, so it is asked to run `frame-put.mjs`: the owner sees a short command whose comment lines name the frame's and the page's origin, and the value comes back to this server over a private socket. The server then holds it in memory until it has filled the field.
 
 **Where the user types:** the [master-agent](https://github.com/trmquang93/master-agent-app) hub shows a hidden-input dialog on the Mac and, at the same time, a sheet on the paired iPhone; the first answer wins and closes the other. No answer is `timed_out`; without a running hub these tools cannot ask.
+
+**The prompt says what it is for**, in your words and marked as yours: `label` (which secret), `belongs_to` (what account, key or project) and `after` (what happens once they send it), each 10 to 120 characters and required.
 
 **The next step is declared with the request** (`submit` = the field's own form button; `click` / `click_selector` = a named button) and shown before anything is typed. The hub checks the page and the button again, does it, and reports `{filled, action, page: {moved, errors_shown, asks_for}}`: no text or address of the page, which could spell the value; look at the tab for more.
 

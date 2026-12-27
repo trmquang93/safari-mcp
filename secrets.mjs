@@ -11,11 +11,11 @@ const PUT_SECONDS = 600;
 /**
  * One request. Resolves {ok, status: done|cancelled|timed_out|refused|busy|failed, error?, ...facts} and never rejects.
  */
-export function askHub({ target, kind = "password", note = "", timeoutSeconds = 120, path = hubSocket() }) {
+export function askHub({ target, kind = "password", note = "", belongs_to = "", after = "", timeoutSeconds = 120, path = hubSocket() }) {
   return new Promise((resolve) => {
     let got = "", done = false;
     const finish = (r) => { if (!done) { done = true; clearTimeout(timer); sock.destroy(); resolve(r); } };
-    const sock = net.createConnection(path, () => sock.write(JSON.stringify({ t: "secret", kind, note, timeout: timeoutSeconds, target }) + "\n"));
+    const sock = net.createConnection(path, () => sock.write(JSON.stringify({ t: "secret", kind, note, belongs_to, after, timeout: timeoutSeconds, target }) + "\n"));
     const timer = setTimeout(() => finish({ ok: false, status: "failed", error: "the master-agent hub did not answer" }), (timeoutSeconds + PUT_SECONDS + 60) * 1000);
     sock.on("data", (d) => {
       got += d;

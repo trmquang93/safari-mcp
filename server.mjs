@@ -1073,7 +1073,9 @@ server.registerTool("keychain_fill_login", {
   if (submit && at.step !== "username") await assertMaySubmitPassword();
   if (at.thirdParty) {
     const answer = await askHere({ decision: at, what: "APPROVE? Type ok to fill the saved login " + item.account + " (saved for " + item.host + ") into", kind: "text", timeoutSeconds: approvalSeconds,
-      note: "Approve a sign-in frame from " + at.host + " on " + page.pageHost + ": type ok" });
+      note: "Type ok (not a password) to approve a sign-in frame from " + at.host,
+      belongs_to: "Your saved login " + item.account + " (saved for " + item.host + ")",
+      after: "With ok, its password is filled into that frame on " + page.pageHost + "; with anything else, nothing is" });
     if (answer.r || !approvedAnswer(answer.value)) return json({ ok: false, status: "not_approved", origin: at.origin, page: page.pageHost, message: "the sign-in frame is another site than the page or the expected one and the owner did not approve it" + (answer.r ? " (" + answer.r.status + (answer.r.error ? ": " + answer.r.error : "") + ")" : "") + "; nothing was filled" });
   }
   if (at.step !== "username") { // the username step needs no secret, so no Keychain prompt
@@ -1151,7 +1153,7 @@ const FRAME_PUT = fileURLToPath(new URL("./frame-put.mjs", import.meta.url));
  * frame, so it is asked to run a command instead: the comment lines of that command are what the owner sees and approves, and
  * frame-put.mjs hands the value over a private socket. Nothing is used unless the hub itself says it ran the command.
  */
-async function askHere({ decision, what, note, kind, timeoutSeconds }) {
+async function askHere({ decision, what, note, belongs_to, after, kind, timeoutSeconds }) {
   let value = null;
   const dir = mkdtempSync(join(tmpdir(), "smcp-")), sock = join(dir, "s");
   const server = net.createServer((c) => {
@@ -1168,7 +1170,7 @@ async function askHere({ decision, what, note, kind, timeoutSeconds }) {
     await new Promise((res, rej) => { server.once("error", rej); server.listen(sock, res); });
     chmodSync(sock, 0o600);
     const command = approvalCommand({ decision, what, argv: [process.execPath, FRAME_PUT, sock] });
-    const r = await askHub({ target: { type: "env", name: "FRAME_SECRET", command, cwd: homedir(), timeout: 30 }, kind, timeoutSeconds, note: note.slice(0, 120) });
+    const r = await askHub({ target: { type: "env", name: "FRAME_SECRET", command, cwd: homedir(), timeout: 30 }, kind, timeoutSeconds, note: note.slice(0, 120), belongs_to, after });
     if (r.ok && r.exit_code === 0 && value !== null) return { value };
     return { r: r.ok ? { ok: false, status: "failed", error: "the hub ran the command but the value did not arrive" } : r };
   } finally {
@@ -1178,7 +1180,7 @@ async function askHere({ decision, what, note, kind, timeoutSeconds }) {
 }
 
 /** secret_request into a frame or shadow root (or split boxes): the document's real address is shown, then checked again before typing. */
-async function frameSecret({ note, kind, target: T, timeoutSeconds }, S) {
+async function frameSecret({ note, belongs_to, after, kind, target: T, timeoutSeconds }, S) {
   if ((!T.text && !T.boxes) || T.selector || T.submit || T.click_selector) throw new Error("a field in a frame or shadow root is named by text (its label) only; to sign in after filling, name the button with click (no selector, submit or click_selector)");
   if (kind === "password" && T.boxes) throw new Error("boxes is for one-time codes (kind otp or text)");
   if (kind === "password" && T.click) await assertMaySubmitPassword();
@@ -1188,7 +1190,7 @@ async function frameSecret({ note, kind, target: T, timeoutSeconds }, S) {
   const seen = await withFrames(T.tab, ({ rows, href }) => ({ ...pickIn(rows), href }));
   if (!seen.ok) throw new Error("refused: " + seen.reason);
 
-  const answer = await askHere({ decision: seen, what: T.boxes ? "Types a " + T.boxes + "-box code into" : "Types it into", kind, timeoutSeconds, note: "Into the " + seen.host + " frame on " + seen.pageHost + ": " + note });
+  const answer = await askHere({ decision: seen, what: T.boxes ? "Types a " + T.boxes + "-box code into" : "Types it into", kind, timeoutSeconds, note, belongs_to, after });
   if (answer.r) return json(answer.r);
   const value = answer.value;
   S.push(value);
@@ -1213,8 +1215,8 @@ async function frameSecret({ note, kind, target: T, timeoutSeconds }, S) {
 }
 
 /** The hub asks the iPhone and delivers the answer; this server only names the destination and passes on what happened. */
-async function secretRequest({ note, kind, target: T, timeoutSeconds }, S) {
-  if (T.type === "page" && (T.frame || T.boxes)) return frameSecret({ note, kind, target: T, timeoutSeconds }, S);
+async function secretRequest({ note, belongs_to, after, kind, target: T, timeoutSeconds }, S) {
+  if (T.type === "page" && (T.frame || T.boxes)) return frameSecret({ note, belongs_to, after, kind, target: T, timeoutSeconds }, S);
   let target;
   if (T.type === "page") {
     if (!T.selector && !T.text) throw new Error("a page target needs selector or text (the field to fill)");
@@ -1229,47 +1231,61 @@ async function secretRequest({ note, kind, target: T, timeoutSeconds }, S) {
     if (!T.path) throw new Error("a file target needs path");
     target = { type: "file", path: resolve(T.path.replace(/^~(?=$|\/)/, homedir())), overwrite: !!T.overwrite };
   }
-  const r = await askHub({ target, kind, note, timeoutSeconds });
+  const r = await askHub({ target, kind, note, belongs_to, after, timeoutSeconds });
   return json(r.page?.asks_for ? { ...r, next: USER_STEP_NOTE } : r);
 }
 
 const WAIT_NOTE = "A dialog on the Mac and the paired iPhone (Master Agent app) ask at the same time; the first answer wins. No answer gives status timed_out. ";
 
+// What the user reads at the top of the prompt, to know WHICH secret to type and why. Shown as this server's words, in quotes.
+const EXPLAIN_NOTE = "The user reads your explanation to decide WHICH secret to type, often on a phone, away from the screen and knowing nothing of your task: name the exact secret, what it belongs to and what happens after, with real names, versions and accounts, in the language the user speaks. ";
+const said = (what) => z.string().trim().min(10).max(120).describe(what);
+const BELONGS_TO = said("The account, key, device or project it belongs to, named exactly, e.g. \"Signing key of the master-agent Mac releases (~/.minisign/ma.key)\" or \"GitHub account octocat, repository octocat/site\". Not \"the project\".");
+const AFTER = said("Why it is needed: what happens once they send it, e.g. \"Signs release v0.14.0 and uploads it to GitHub\". Not \"continues the task\".");
+const which = said("WHICH secret, by the name the user knows it by, e.g. \"Password of the minisign release key\" or \"GitHub personal access token (repo scope)\". Not just \"password\" or a variable name.");
+
 server.registerTool("secret_request", {
   description:
     "Ask the USER to type a secret (password, token, one-time code, any value) and have it put somewhere without it being returned to you: the result says only what happened, never the value or anything made from it (a page field it was filled into can be read by page script: do not read it back). " + WAIT_NOTE +
-    "Both show the destination and the next step (built by the Mac, not by you), which pane asks, and your label. Targets: " +
+    "Both show your label, belongs_to and after first, marked as your words, then the destination and the next step (built by the Mac, not by you) and which pane asks. " + EXPLAIN_NOTE + "Targets: " +
     "page = fill a field of a tab (selector or text; https and same-site form only; a field inside an iframe or shadow root needs frame:<site or \"any\">, and split one-time-code boxes need boxes:<n>; the dialog then shows the holding document's real origin and a small command that carries the value back to this server, which checks the address again before filling). Say what happens next with submit or click: it is done for you right after filling, and the result says what became of the page " +
     "({filled, action, page: {moved, errors_shown, asks_for: one_time_code | password | null}}), never its text: read the tab for more; " +
     "keychain = store in the login keychain (server host + account) for keychain_fill_login; " +
     "file = write to path with mode 600 (refused inside a git repo unless gitignored). To give a secret to a command use run_with_secret. " +
     "Status: done | cancelled | timed_out | refused | busy (one request at a time) | failed. Use this instead of asking the user to paste a secret into the chat.",
   inputSchema: {
-    label: z.string().min(1).max(120).describe("What is being asked for, e.g. \"GitHub personal access token\"."),
+    label: which,
+    belongs_to: BELONGS_TO,
+    after: AFTER,
     kind: z.enum(["password", "token", "otp", "text"]).default("password"),
     target: TARGET,
     timeoutSeconds: z.number().int().min(10).max(600).default(120).describe("How long to wait for the user."),
   },
-}, secretTool(({ label, kind, target, timeoutSeconds }, S) => secretRequest({ note: label, kind, target, timeoutSeconds }, S)));
+}, secretTool(({ label, belongs_to, after, kind, target, timeoutSeconds }, S) => secretRequest({ note: label, belongs_to, after, kind, target, timeoutSeconds }, S)));
 
 server.registerTool("keychain_save_login", {
   description:
     "Add a web login to the macOS login keychain so keychain_fill_login can use it (e.g. for accounts that live only in iCloud Keychain / the Passwords app). " + WAIT_NOTE +
-    "The item is created so that the first read asks the user once on the Mac (Allow / Always Allow).",
+    "The item is created so that the first read asks the user once on the Mac (Allow / Always Allow). " + EXPLAIN_NOTE,
   inputSchema: {
+    belongs_to: BELONGS_TO,
+    after: AFTER,
     server: z.string().describe("Host of the site, e.g. id1.cloud.huawei.com (registrable domain also fine: huawei.com)."),
     account: z.string().describe("Username / email."),
     timeoutSeconds: z.number().int().min(10).max(600).default(120),
   },
-}, secretTool((a) => secretRequest({ note: "Password for " + a.account, kind: "password", target: { type: "keychain", server: a.server, account: a.account }, timeoutSeconds: a.timeoutSeconds })));
+}, secretTool((a) => secretRequest({ note: "Password for " + a.account, belongs_to: a.belongs_to, after: a.after, kind: "password", target: { type: "keychain", server: a.server, account: a.account }, timeoutSeconds: a.timeoutSeconds })));
 
 server.registerTool("run_with_secret", {
   description:
     "Ask the USER for a secret and run ONE shell command that gets it as an environment variable. " + WAIT_NOTE +
     "The dialog and the phone show the whole command (at most 800 characters, 12 lines) and the folder; the user sends the secret only if they accept that exact command, and the hub on the Mac runs it, once, with only PATH, HOME, USER, LANG, TMPDIR and the variable. " +
-    "Its output is thrown away (it could hold the secret): you get the exit code. Write the command so that the exit code says what you need.",
+    "Its output is thrown away (it could hold the secret): you get the exit code. Write the command so that the exit code says what you need. " +
+    "The prompt shows your label, belongs_to and after first, marked as your words. " + EXPLAIN_NOTE,
   inputSchema: {
-    label: z.string().min(1).max(120).describe("What is being asked for."),
+    label: which,
+    belongs_to: BELONGS_TO,
+    after: AFTER,
     env_name: z.string().describe("Variable the command reads, e.g. GITHUB_TOKEN."),
     command: z.string().min(1).max(800).describe("Shell command (/bin/sh -c)."),
     cwd: z.string().optional().describe("Folder to run in (default: home)."),
@@ -1277,9 +1293,9 @@ server.registerTool("run_with_secret", {
     timeoutSeconds: z.number().int().min(1).max(600).default(60).describe("How long the command may run."),
     waitSeconds: z.number().int().min(10).max(600).default(120).describe("How long to wait for the user."),
   },
-}, secretTool(async ({ label, env_name, command, cwd, kind, timeoutSeconds, waitSeconds }) => {
+}, secretTool(async ({ label, belongs_to, after, env_name, command, cwd, kind, timeoutSeconds, waitSeconds }) => {
   const target = { type: "env", name: env_name, command, cwd: resolve((cwd || homedir()).replace(/^~(?=$|\/)/, homedir())), timeout: timeoutSeconds };
-  return json(await askHub({ target, kind, note: label, timeoutSeconds: waitSeconds }));
+  return json(await askHub({ target, kind, note: label, belongs_to, after, timeoutSeconds: waitSeconds }));
 }));
 
 // ---------- batch and goal ----------
