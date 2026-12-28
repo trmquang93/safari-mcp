@@ -395,6 +395,65 @@ static int cancelSheet(pid_t pid, CGWindowID wid, BOOL press) {
   return 0;
 }
 
+// ---------- putting a value into a field ----------
+static id param(AXUIElementRef e, CFStringRef name, id of) {
+  CFTypeRef v = NULL;
+  if (!of || AXUIElementCopyParameterizedAttributeValue(e, name, (__bridge CFTypeRef)of, &v) != kAXErrorSuccess || !v) return nil;
+  return CFBridgingRelease(v);
+}
+static void setSelection(AXUIElementRef e, CFRange range) {
+  AXValueRef selection = AXValueCreate(kAXValueCFRangeType, &range);
+  AXUIElementSetAttributeValue(e, kAXSelectedTextRangeAttribute, selection);
+  CFRelease(selection);
+}
+/** Waits while the user types in this very window (Safari in front, this window focused): their keys would mix into the field. */
+static BOOL userNotTypingThere(pid_t pid, CGWindowID window) {
+  for (int i = 0; i < 100; i++) {
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate date]]; // frontmostApplication is only brought up to date by it
+    if ([NSWorkspace sharedWorkspace].frontmostApplication.processIdentifier != pid || focusedWindow(pid) != window ||
+        CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGEventKeyDown) >= 1.5) return YES;
+    usleep(100000);
+  }
+  return NO;
+}
+// The accessibility tree follows the page a moment later: what was just written is waited for, not read once.
+static BOOL hasLength(AXUIElementRef e, NSUInteger length) {
+  for (int i = 0; i < 40; i++) {
+    if (string(e, kAXValueAttribute).length == length) return YES;
+    usleep(50000);
+  }
+  return NO;
+}
+/** The document's selection, once it is a caret inside this field; nil if it does not get there. */
+static id caretIn(AXUIElementRef e) {
+  for (int i = 0; i < 20; i++, usleep(50000)) {
+    id range = attr(e, CFSTR("AXSelectedTextMarkerRange"));
+    if (!range || CFGetTypeID((__bridge CFTypeRef)range) != AXTextMarkerRangeGetTypeID()) continue;
+    if (![param(e, CFSTR("AXLengthForTextMarkerRange"), range) isEqual:@0]) continue;
+    id start = CFBridgingRelease(AXTextMarkerRangeCopyStartMarker((__bridge AXTextMarkerRangeRef)range));
+    id owner = param(e, CFSTR("AXUIElementForTextMarker"), start);
+    for (int depth = 0; owner && !CFEqual((__bridge CFTypeRef)owner, e) && depth < 20; depth++) owner = attr((__bridge AXUIElementRef)owner, kAXParentAttribute);
+    if (owner && CFEqual((__bridge CFTypeRef)owner, e)) return range;
+  }
+  return nil;
+}
+/**
+ * Puts a password in as an editing command does, so the page gets beforeinput and input, with no key and whatever app is in front
+ * (WebKit's private AXTextOperation; setting AXValue on a password field tells the page nothing). Only into the emptied field, at a
+ * caret shown to be inside it: a replacement over old text would get its letter case changed. The caller reads back what arrived.
+ */
+static void insertSecret(AXUIElementRef e, NSString *value) {
+  // a line break typed into a form field submits the form
+  if ([value rangeOfCharacterFromSet:[NSCharacterSet newlineCharacterSet]].location != NSNotFound) return;
+  AXUIElementSetAttributeValue(e, kAXValueAttribute, (__bridge CFTypeRef)@"");
+  if (!hasLength(e, 0)) return;
+  setSelection(e, CFRangeMake(0, 0));
+  id range = caretIn(e);
+  if (!range) return;
+  param(e, CFSTR("AXTextOperation"), @{ @"AXTextOperationType": @"TextOperationReplace", @"AXTextOperationMarkerRanges": @[ range ],
+    @"AXTextOperationReplacementString": value, @"AXTextOperationSmartReplace": @NO });
+}
+
 static int ax(pid_t pid, CGWindowID wid) {
   if (!AXIsProcessTrusted()) return fail("no Accessibility permission for the app that runs this server");
   id window = axWindow(pid, wid);
@@ -418,38 +477,37 @@ static int ax(pid_t pid, CGWindowID wid) {
         say(err == kAXErrorSuccess ? @{ @"ok": @YES } : @{ @"ok": @NO, @"error": @"the element could not be pressed" });
       } else if ([q[@"op"] isEqual:@"fill"] && [q[@"value"] isKindOfClass:[NSString class]]) {
         NSString *value = q[@"value"];
-        // WebKit sets a password field without any input event, so the page never learns of it (React keeps it empty). Set it with one
-        // character too many and remove that one with a real Backspace to this window alone: the event carries the finished value, and
-        // the secret itself never travels as keystrokes.
         BOOL secure = [string(e, kAXSubroleAttribute) isEqualToString:@"AXSecureTextField"];
-        NSString *put = secure ? [value stringByAppendingString:@"x"] : value;
+        if (!userNotTypingThere(pid, wid)) { say(@{ @"ok": @NO, @"error": @"the user is typing in that window; nothing was filled" }); continue; }
+        if (secure) declineSaveOffer(pid, wid);
         // Never set kAXFocused: WebKit answers it by asking Safari for the window's focus, and Safari raises itself for that. A press is a
         // click inside the page (what lets a frame of another origin take focus) and a selection puts the caret in the field.
         AXUIElementPerformAction(e, kAXPressAction);
-        CFRange all = CFRangeMake(0, string(e, kAXValueAttribute).length);
-        AXValueRef selection = AXValueCreate(kAXValueCFRangeType, &all);
-        AXUIElementSetAttributeValue(e, kAXSelectedTextRangeAttribute, selection);
-        CFRelease(selection);
+        setSelection(e, CFRangeMake(0, string(e, kAXValueAttribute).length));
         usleep(100000);
         // WebKit types the value wherever the focus is: never without having it on this field
         if (![attr(e, kAXFocusedAttribute) isEqual:@YES]) { say(@{ @"ok": @NO, @"error": @"the field did not take the focus; nothing was typed" }); continue; }
-        AXError err = AXUIElementSetAttributeValue(e, kAXValueAttribute, (__bridge CFTypeRef)put);
-        usleep(150000);
+        AXError err = kAXErrorSuccess;
         BOOL told = YES;
-        if (secure && err == kAXErrorSuccess) {
-          CFRange end = CFRangeMake(put.length, 0);
-          AXValueRef caret = AXValueCreate(kAXValueCFRangeType, &end);
-          AXUIElementSetAttributeValue(e, kAXSelectedTextRangeAttribute, caret);
-          CFRelease(caret);
-          const char *backspace[] = { "51" };
-          told = keys(pid, wid, 1, backspace) == 0;
-          usleep(200000);
+        if (secure) insertSecret(e, value);
+        else err = AXUIElementSetAttributeValue(e, kAXValueAttribute, (__bridge CFTypeRef)value);
+        if (secure && !hasLength(e, value.length)) {
+          // A WebKit that did not take the insert: set one character too many and remove it with a real Backspace to this window alone,
+          // so the event carries the finished value and the secret never travels as keystrokes. Refused while Safari is in front.
+          NSString *put = [value stringByAppendingString:@"x"];
+          err = AXUIElementSetAttributeValue(e, kAXValueAttribute, (__bridge CFTypeRef)put);
+          told = NO;
+          if (err == kAXErrorSuccess && hasLength(e, put.length)) {
+            setSelection(e, CFRangeMake(put.length, 0));
+            const char *backspace[] = { "51" };
+            told = keys(pid, wid, 1, backspace) == 0;
+          }
         }
         // a password field reads back as bullets of the same length
-        BOOL kept = err == kAXErrorSuccess && told && string(e, kAXValueAttribute).length == value.length;
+        BOOL kept = err == kAXErrorSuccess && told && hasLength(e, value.length);
         if (!kept && secure) AXUIElementSetAttributeValue(e, kAXValueAttribute, (__bridge CFTypeRef)@"");
         say(kept ? @{ @"ok": @YES } : @{ @"ok": @NO, @"error": !secure ? @"the field did not keep the value"
-          : @"the page could not be told about the password (that takes one key to the agent window: Safari must not be the frontmost app); the field was emptied" });
+          : @"the page could not be told about the password: the field did not keep what was inserted, and the fallback (one key to the agent window, never sent while Safari is in front) did not work either; the field was emptied" });
       } else say(@{ @"ok": @NO, @"error": @"bad request" });
     }
   }

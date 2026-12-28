@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>safari-mcp ax fill fixture</title>
+<input type="password" aria-label="Page password">
+<input type="password" aria-label="Used password" value="Old-value">
+<input type="text" aria-label="Email">
+<div id="shadow"></div>
+<iframe sandbox="allow-scripts" style="width:400px;height:100px"></iframe>
+<script>
+  // Each event a field gets, with the made-up value it holds then. The same function watches the page, the shadow root and the frame.
+  function watch(root) {
+    for (const type of ["keydown", "keypress", "keyup", "beforeinput", "input"])
+      root.addEventListener(type, (e) => webkit.messageHandlers.log.postMessage(JSON.stringify(
+        { field: e.target.getAttribute("aria-label"), type, inputType: e.inputType, value: e.target.value })), true);
+  }
+  watch(document);
+  const root = document.getElementById("shadow").attachShadow({ mode: "closed" });
+  root.innerHTML = '<input type="password" aria-label="Shadow password">';
+  watch(root);
+  const frame = document.querySelector("iframe");
+  frame.onload = () => webkit.messageHandlers.log.postMessage("ready");
+  frame.srcdoc = '<meta charset="utf-8"><input type="password" aria-label="Frame password"><script>(' + watch + ')(document)<' + '/script>';
+</script>

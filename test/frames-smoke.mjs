@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { secretForms } from "../lib.mjs";
+import { screenLocked } from "../agent-window.mjs";
 import { frameFixture } from "./frames-server.mjs";
 import { psSampler } from "./fixture.mjs";
 
@@ -82,12 +83,26 @@ const fronts = new Set();
 const sampler = setInterval(() => execFile("sh", ["-c", "lsappinfo info -only name $(lsappinfo front)"], (e, o) => { if (!e) fronts.add(o.trim()); }), 200);
 const ps = psSampler(SECRETS);
 const results = [];
+// SMOKE_SAFARI_FRONT=1 is the other case, only for when nobody is at the Mac: it BRINGS SAFARI TO THE FRONT once the agent window exists
+// (=agent: with the agent window as Safari's front window) and runs the sign-in checks with it there. A password that needed a key
+// would fail them. The app that was in front gets the front back at the end.
+const inFront = process.env.SMOKE_SAFARI_FRONT || "";
+const appBefore = () => execFileSync("sh", ["-c", "lsappinfo info -only bundleid $(lsappinfo front)"]).toString().match(/="([^"]+)"/)?.[1];
+const before = inFront && appBefore();
+if (inFront && (await screenLocked())) {
+  console.log("INCONCLUSIVE: the screen is locked: nothing can be put in front, and Safari gives no accessibility tree. Unlock the Mac and run again.");
+  process.exit(2);
+}
 // SMOKE_ONLY=<regex> runs the checks it matches; SMOKE_STOP_IF_SAFARI=1 (someone is at the Mac) runs nothing more once Safari is frontmost
-const only = new RegExp(process.env.SMOKE_ONLY || "");
+const only = new RegExp(process.env.SMOKE_ONLY || (inFront ? "^keychain fill|^secret_request|no secret" : ""));
 const check = async (name, fn) => {
   if (!only.test(name)) return;
   if (process.env.SMOKE_STOP_IF_SAFARI === "1" && /Safari/.test(front() + [...fronts].join())) { results.push("FAIL " + name + ": not run, Safari is frontmost"); return console.log(results.at(-1)); }
-  try { await fn(); results.push("PASS " + name); }
+  try {
+    await fn();
+    if (inFront && !name.startsWith("no secret")) assert.match(front(), /"Safari"/, "Safari was not in front: the check says nothing about that case");
+    results.push("PASS " + name);
+  }
   catch (e) { results.push("FAIL " + name + ": " + String(e.message).slice(0, 700)); }
   console.log(results.at(-1));
 };
@@ -96,8 +111,14 @@ const a = await server();
 const { ok, call, fails } = a;
 let tab;
 const open = async (url) => {
-  if (!tab) tab = (await ok("safari_open", { url })).split(" ")[0];
-  else {
+  if (!tab) {
+    tab = (await ok("safari_open", { url })).split(" ")[0];
+    if (inFront) {
+      const wid = /agent window: (\d+)/.exec(await ok("safari_tabs"))[1];
+      execFileSync("osascript", ["-e", 'tell application "Safari"', "-e", "activate",
+        ...(inFront === "agent" ? ["-e", `set index of (first window whose id is ${wid}) to 1`] : []), "-e", "end tell"]);
+    }
+  } else {
     await new Promise((r) => setTimeout(r, 2000)); // the fixture forgets a filled password first (no Save Password offer on leaving)
     await ok("safari_open", { url, mode: "same_tab", tab });
   }
@@ -366,7 +387,8 @@ try {
   hub.close();
   fx.close();
   rmSync(dir, { recursive: true, force: true });
+  if (before && !["com.apple.Safari", "com.apple.loginwindow"].includes(before)) execFileSync("open", ["-b", before]);
 }
 const failed = results.filter((r) => r.startsWith("FAIL"));
-console.log(results.length - failed.length + "/" + results.length + " passed" + (startedInSafari ? " (Safari was frontmost at start: focus check uninformative)" : ""));
+console.log(results.length - failed.length + "/" + results.length + " passed" + (inFront ? " (with Safari frontmost)" : startedInSafari ? " (Safari was frontmost at start: focus check uninformative)" : ""));
 process.exit(failed.length ? 1 : 0);
