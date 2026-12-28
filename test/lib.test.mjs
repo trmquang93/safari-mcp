@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import { parseTab, pageLoaded, pageNote, wrapJs, parseResult, truncate, hint, focusRefusal, USER_AWAY_SECONDS, backgroundPresses, USER_STEP_JS, USER_STEP_NOTE, frameDecision, frameLoginPlan, pickFrameField, pickFrameBoxes, pickFrameButton, pickFrameControl, screenIsLocked, DIALOG_LOCKED, rowsOfPage, frameElements, frameText, approvalCommand, approvedAnswer } from "../lib.mjs";
+import { parseTab, pageLoaded, pageNote, wrapJs, parseResult, truncate, hint, focusRefusal, USER_AWAY_SECONDS, backgroundPresses, USER_STEP_JS, USER_STEP_NOTE, frameDecision, frameLoginPlan, pickFrameField, pickFrameBoxes, pickFrameButton, pickFrameControl, screenIsLocked, DIALOG_LOCKED, rowsOfPage, frameElements, frameText, approvalCommand, approvedAnswer, UNKNOWN_DOCUMENT } from "../lib.mjs";
 
 test("parseTab: front by default, so a missing tab never targets a random one", () => {
   assert.deepEqual(parseTab(undefined), { mode: "front", needle: "" });
@@ -419,4 +419,16 @@ test("screenIsLocked: the ioreg flag only; the locked dialog answer never reads 
   assert.equal(screenIsLocked('"IOConsoleUsers" = ({"CGSSessionScreenIsLocked"=Yes})'), true);
   assert.equal(screenIsLocked('"IOConsoleUsers" = ({"kCGSSessionOnConsoleKey"=Yes})'), false);
   assert.ok(!DIALOG_LOCKED.startsWith("No dialog"));
+});
+
+test("a field whose document cannot be established is never filled, and never passes for the page's own", () => {
+  const page = "https://account.apple.com/sign-in", frames = [page, UNKNOWN_DOCUMENT];
+  const rows = [{ i: 0, role: "AXTextField", subrole: "", label: "Email or Phone Number", frames }];
+  for (const expected of [undefined, "apple.com", "account.apple.com", "any"]) {
+    assert.match(frameDecision({ frames, expected }).reason, /cannot be established/);
+    assert.match(pickFrameField(rows, { expected, text: "Email" }).reason, /cannot be established/);
+    assert.match(frameLoginPlan(rows, { expected }).reason, /cannot be established/);
+  }
+  assert.equal(pickFrameControl(rows, { expected: "apple.com", text: "Email" }).ok, false);
+  assert.deepEqual(frameElements(rows).map((e) => [e.frame, e.page]), [["(unknown document)", undefined]]);
 });

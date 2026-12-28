@@ -48,7 +48,7 @@ Goal: sign in, or hand a token to a site, a file or a command, without the secre
 `secret_request` targets (`target.type`): `page` (`selector` or `text`, `tab?`, `submit?` / `click?` / `click_selector?`: https only, the form must post to the same site), `keychain` (`server`, `account`), `file` (`path`, `overwrite?`: mode 600, refused inside a git repo unless gitignored and untracked, never through a symlink). For a command there is `run_with_secret`.
 
 ### Frames, shadow DOM, split code boxes
-Page script cannot enter another origin's iframe or a closed shadow root, so these are read and filled through Safari's accessibility tree (`vscreen ax`; needs Accessibility permission for the app that runs the server). The address of the document that holds a field is WebKit's own, so a page cannot fake it. Nothing is specific to any site.
+Page script cannot enter another origin's iframe or a closed shadow root, so these are read and filled through Safari's accessibility tree (`vscreen ax`; needs Accessibility permission for the app that runs the server). The address of the document that holds a field is WebKit's own, so a page cannot fake it. WebKit leaves the frame itself out of that tree for an `<iframe role=…>` (e.g. `role=none` on account.apple.com): the server takes the role off the page's own frames while it reads or fills, and puts it back. Each field is also matched against the document WebKit says it belongs to; if the two disagree (such a frame inside another origin's frame) the address is shown as `(unknown document)` and nothing is filled or clicked there. Nothing is specific to any site.
 
 | What | How |
 |---|---|
@@ -123,7 +123,7 @@ macOS only (uses `osascript`). Node 18+.
 - No real mouse. Real keystrokes only through `safari_native_key` (needs Accessibility permission for the app that runs the server; everything else works without it).
 - Screenshot shows the window's *current* tab, so it switches to the requested tab first (harmless in the agent window; on one of your own tabs it changes what you see).
 - Your own tabs are reachable only by an explicit spec (`url:`, `title:`, `1:3`); `url:`/`title:` search the agent window first. JS, click and type on your tab do not change focus.
-- It acts as you in every site you are logged in to. Use `url:` / `title:` tab specs; `safari_close_tab` requires an explicit tab.
+- It acts as you in every site you are logged in to. Use `url:` / `title:` tab specs; `safari_close_tab` requires an explicit tab, and answers `closed` only when the tab is gone (a native sheet over the agent window, e.g. a file panel or a sign-in offer, holds a close back: it is cancelled first; one over your own window is left to you).
 - Secrets: use `safari_extract_to_file` so values go page -> file (mode 600) and never into the conversation.
 
 ## Tips

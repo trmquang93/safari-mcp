@@ -13,8 +13,8 @@ import { z } from "zod";
 import { parseTab, pageLoaded, wrapJs, wrapJsAsync, pollJs, needsAsync, KEY_CODES, parseResult, truncate, hint, chunkString, uploadPathProblem, mimeFor, isBrowserShortcut, isGoogleEditorUrl, GOAL_SNAPSHOT_JS, GOAL_MET_MIN, GOAL_PICK_MIN, goalRequest, readGoalAnswer, riskyControl, pageNote, DIALOG_LOCKED } from "./lib.mjs";
 import { hostOf, siteKey, loginHostDecision, pageDestinationDecision, actionDecision, redact, toAsciiJs, appleScriptString, LOGIN_PROBE_JS, loginFillJs } from "./lib.mjs";
 import { focusRefusal, backgroundPresses, USER_STEP_JS, USER_STEP_NOTE } from "./lib.mjs";
-import { rowsOfPage, inFrame, frameLoginPlan, pickFrameField, pickFrameBoxes, pickFrameButton, pickFrameControl, frameElements, frameText, approvalCommand, approvedAnswer, REACTED_JS, NO_REACTION_NOTE } from "./lib.mjs";
-import { AGENT_FILE, markUsed, markCreated, touchUsed, bringToNewScreen, returnFromNewScreen, isCovered, showForUser, userDone, closeAgentWindow, release, sendKeysInBackground, userIdleSeconds, safariIsFrontmost, openAx, otherAgentWindows, forgetStale, screenLocked } from "./agent-window.mjs";
+import { SHOW_FRAMES_JS, HIDE_FRAMES_JS, UNKNOWN_DOCUMENT, rowsOfPage, inFrame, frameLoginPlan, pickFrameField, pickFrameBoxes, pickFrameButton, pickFrameControl, frameElements, frameText, approvalCommand, approvedAnswer, REACTED_JS, NO_REACTION_NOTE } from "./lib.mjs";
+import { AGENT_FILE, markUsed, markCreated, touchUsed, bringToNewScreen, returnFromNewScreen, isCovered, showForUser, userDone, closeAgentWindow, release, sendKeysInBackground, userIdleSeconds, safariIsFrontmost, openAx, cancelSheet, otherAgentWindows, forgetStale, screenLocked } from "./agent-window.mjs";
 import { listLogins, readPassword } from "./keychain.mjs";
 import { askHub } from "./secrets.mjs";
 
@@ -391,13 +391,45 @@ server.registerTool("safari_close_tab", {
   description: "Close a tab. Requires an explicit tab (no default) so the wrong tab is never closed by accident.",
   inputSchema: { tab: z.string() },
 }, wrap(async ({ tab: t }) => {
-  const script = FIND_TAB + `
+  const [wid, ti, before] = (await osa(FIND_TAB + `
 on run argv
   set loc to my findTab(item 1 of argv, item 2 of argv, item 3 of argv)
-  tell application "Safari" to close tab (item 2 of loc) of window (item 1 of loc)
-  return "closed"
-end run`;
-  return text(await osa(script, await tabArgs(t)));
+  tell application "Safari"
+    set w to window (item 1 of loc)
+    return ((id of w) as text) & ":" & ((item 2 of loc) as text) & ":" & ((count of tabs of w) as text)
+  end tell
+end run`, await tabArgs(t))).split(":");
+  const close = () => osa(`on run argv
+  tell application "Safari" to close tab (item 2 of argv as integer) of (first window whose id is (item 1 of argv as integer))
+end run`, [wid, ti]);
+  // Safari answers a close it holds back (a sheet is over the window) like one it did: only the tab count tells
+  const gone = async () => {
+    for (let i = 0; i < 10; i++) {
+      const n = await osa(`on run argv
+  tell application "Safari"
+    if not (exists (first window whose id is (item 1 of argv as integer))) then return "0"
+    return (count of tabs of (first window whose id is (item 1 of argv as integer))) as text
+  end tell
+end run`, [wid]);
+      if (Number(n) < Number(before)) return true;
+      await sleep(200);
+    }
+    return false;
+  };
+  await close();
+  if (await gone()) return text("closed");
+  // a sheet is only ever cancelled in our own window: in the user's it is theirs to answer
+  const own = wid === storedAgentId();
+  const sheet = await cancelSheet(wid, { press: own }).catch((e) => ({ error: e.message }));
+  const what = sheet.sheet ? "a native Safari sheet is over that window" + (sheet.title ? " (" + J(sheet.title) + ")" : "") : "";
+  if (sheet.cancelled) {
+    // Safari goes through with the close it was holding once the sheet is gone; ask again only if it did not
+    if (await gone()) return text("closed (" + what + ": cancelled it)");
+    await close();
+    if (await gone()) return text("closed (" + what + ": cancelled it)");
+  }
+  throw new Error("the tab is still open: Safari did not close it" + (what ? "; " + what + (own ? ", and it could not be cancelled" : ", in a window of the user's: theirs to answer, after which Safari may close the tab") : "") +
+    (sheet.error ? "; the window could not be looked at: " + sheet.error : "") + (own ? ". safari_window action=close removes the whole agent window." : ""));
 }));
 
 // ---------- the virtual screen ----------
@@ -440,20 +472,29 @@ reg("safari_js", {
 /**
  * A tab read through accessibility, other origins' frames and shadow DOM included (page script cannot see into them): {rows, request, close, wid, href}.
  * Only rows of the tab's own page count. The tab is made its window's current one (that is all Safari exposes).
+ * Frames with a role are shown to accessibility for as long as the result is open: close() puts them back.
  */
 async function openFrames(t) {
   const { wid } = await selectTab(t);
-  for (let i = 0; ; i++) {
-    const { href, iframes } = await runJs(t, "return {href:location.href,iframes:document.querySelectorAll('iframe,frame').length}", { statements: true });
-    const ax = await openAx(wid);
-    const rows = rowsOfPage(ax.rows, href);
-    // WebKit builds a frame's tree only once it is asked for
-    if ((iframes ? rows.some(inFrame) : rows.length) || i >= 5) return { ...ax, rows, wid, href };
-    ax.close();
-    await new Promise((r) => setTimeout(r, 700));
+  const shown = await runJs(t, SHOW_FRAMES_JS, { statements: true });
+  const restore = () => (shown ? runJs(t, HIDE_FRAMES_JS, { statements: true }).catch(() => {}) : null);
+  try {
+    for (let i = 0; ; i++) {
+      const { href, iframes } = await runJs(t, "return {href:location.href,iframes:document.querySelectorAll('iframe,frame').length}", { statements: true });
+      const ax = await openAx(wid);
+      const rows = rowsOfPage(ax.rows, href);
+      // WebKit builds a frame's tree, and takes a removed role into account, only after a moment
+      const settled = !(shown && rows.some((e) => e.frames.at(-1) === UNKNOWN_DOCUMENT));
+      if (((iframes ? rows.some(inFrame) : rows.length) && settled) || i >= 5) return { ...ax, rows, wid, href, close: async () => { ax.close(); await restore(); } };
+      ax.close();
+      await new Promise((r) => setTimeout(r, 700));
+    }
+  } catch (e) {
+    await restore();
+    throw e;
   }
 }
-const withFrames = async (t, fn) => { const s = await openFrames(t); try { return await fn(s); } finally { s.close(); } };
+const withFrames = async (t, fn) => { const s = await openFrames(t); try { return await fn(s); } finally { await s.close(); } };
 
 reg("safari_read", {
   description: "Return url, title and visible text (innerText) of the page or of one element. frames=true also returns the visible text inside iframes, cross-origin and nested ones included (field contents are never returned).",

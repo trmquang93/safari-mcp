@@ -350,6 +350,13 @@ export function otherAgentWindows() {
   return [...new Set(ids)].filter((id) => /^\d+$/.test(id) && id !== own);
 }
 
+/** The native sheet over a window, if any ({sheet, cancelled, title}); press: cancel it, pressing nothing else. */
+export async function cancelSheet(wid, { press }) {
+  const r = await run(await helper(), [press ? "cancel-sheet" : "sheet", await safariPid(), String(wid)]);
+  if (r.code !== 0) throw new Error((await screenLocked()) ? "the screen is locked" : "accessibility helper: " + r.err.trim());
+  return JSON.parse(r.out);
+}
+
 /**
  * The accessibility tree of a window's current tab, frames of other origins included (vscreen ax): {rows, request, close}.
  * The same process holds the listed elements, so request() acts on exactly the element that was checked. Values go on stdin.

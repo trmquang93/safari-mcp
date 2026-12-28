@@ -587,13 +587,23 @@ export function loginFillJs({ host, protocol, step, formAction, user, password, 
 // ---------- fields page script cannot reach: other origins' frames and shadow DOM (read through accessibility, `vscreen ax`) ----------
 // A row is {i, role, subrole, label, frames}; frames = [the page's URL, ..., the URL of the document that holds the element].
 // Nothing here knows any site: what is expected comes from the call or the saved login.
+/** The last of a row's frames when the document that holds the element cannot be established (vscreen ax): never filled. */
+export const UNKNOWN_DOCUMENT = "";
+/**
+ * WebKit leaves the web area of an <iframe role=…> (role=none on account.apple.com) out of the accessibility tree, so the frame's
+ * address cannot be read. These take the role off the page's own frames (open shadow roots included) while the tree is read and used,
+ * and put it back. A hidden frame further down, inside another origin, stays out of reach: its fields come with UNKNOWN_DOCUMENT.
+ */
+export const SHOW_FRAMES_JS = "var l=window.__smcpRoles=window.__smcpRoles||[],n=0;(function walk(root){[].forEach.call(root.querySelectorAll('*'),function(e){" +
+  "if(e.shadowRoot)walk(e.shadowRoot);if(/^I?FRAME$/.test(e.tagName)&&e.hasAttribute('role')){l.push([e,e.getAttribute('role')]);e.removeAttribute('role');n++}})})(document);return n";
+export const HIDE_FRAMES_JS = "(window.__smcpRoles||[]).forEach(function(p){p[0].setAttribute('role',p[1])});delete window.__smcpRoles;return true";
 export const sameUrl = (a, b) => { try { return new URL(a).href === new URL(b).href; } catch { return false; } };
 /** The rows of the tab whose page is href: anything else in the window's tree is not the tab that was looked at. */
 export const rowsOfPage = (rows, href) => rows.filter((e) => sameUrl(e.frames[0], href));
 export const inFrame = (e) => e.frames.length > 1;
 export const originOf = (url) => { try { const u = new URL(url); return u.origin === "null" ? u.protocol : u.origin; } catch { return "(unreadable)"; } };
 /** origin + path of a document: a query can hold tokens. */
-export const frameName = (url) => { try { return originOf(url) + new URL(url).pathname; } catch { return "(unreadable)"; } };
+export const frameName = (url) => { if (url === UNKNOWN_DOCUMENT) return "(unknown document)"; try { return originOf(url) + new URL(url).pathname; } catch { return "(unreadable)"; } };
 export const framesKey = (frames) => frames.join("\n");
 const framesSeen = (rows) => {
   const names = [...new Set(rows.filter(inFrame).map((e) => frameName(e.frames.at(-1))))];
@@ -608,6 +618,7 @@ const wantedHost = (expected, fallback) => (!expected || expected === "any" ? fa
  */
 export function frameDecision({ frames, expected, allowLocalhost = false }) {
   if (!frames?.length) return { ok: false, reason: "the element's document is unknown" };
+  if (frames.at(-1) === UNKNOWN_DOCUMENT) return { ok: false, reason: "the address of the document that holds the field cannot be established (a frame WebKit hides from accessibility): the user has to type it there themselves" };
   const top = pageDestinationDecision({ pageUrl: frames[0], allowLocalhost });
   if (!top.ok) return top;
   const holder = pageDestinationDecision({ pageUrl: frames.at(-1), allowLocalhost });

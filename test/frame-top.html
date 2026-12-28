@@ -3,9 +3,15 @@
 <title>safari-mcp frame fixture</title>
 <h1>Outer page</h1>
 <div id="slot"></div>
+<div id="attach"></div>
 <script>
   var f = document.createElement('iframe'); f.id = 'login'; f.style.cssText = 'width:640px;height:460px';
-  f.src = new URLSearchParams(location.search).get('frame'); document.getElementById('slot').appendChild(f);
+  f.src = new URLSearchParams(location.search).get('frame');
+  // ?role=none: the shape of account.apple.com's sign-in widget, where WebKit leaves the frame's own web area out of the accessibility tree
+  var role = new URLSearchParams(location.search).get('role'); if (role) { f.setAttribute('role', role); f.title = 'Sign In to your account'; }
+  document.getElementById('slot').appendChild(f);
+  // ?file=1: a file input, which opens a native sheet over the window when pressed
+  if (new URLSearchParams(location.search).get('file')) document.getElementById('attach').innerHTML = '<input type="file" aria-label="Attach a file">';
   // only what the innermost frame chooses to say (lengths and hashes, never a value); a wrapper passes it up
   addEventListener('message', function (e) { window.__frame = e.data; if (parent !== window) parent.postMessage(e.data, '*'); });
 </script>

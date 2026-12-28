@@ -1,4 +1,4 @@
-// The two things safari-mcp needs from macOS that only native code can do. Compiled on first use (agent-window.mjs).
+// What safari-mcp needs from macOS that only native code can do. Compiled on first use (agent-window.mjs).
 //   vscreen screen <width> <height> <leaseFile> <graceSeconds>
 //     creates a virtual display, prints {"display_id",x,y,width,height} and keeps it while this process lives.
 //     It exits by itself once <leaseFile> is gone or has not been touched for <graceSeconds>.
@@ -182,7 +182,8 @@ static int keys(pid_t pid, CGWindowID window, int count, const char **specs) {
 
 // ---------- the accessibility tree of one window: the only view into a cross-origin frame ----------
 //   vscreen ax <safariPid> <windowId>
-// prints one JSON line {"ok":true,"elements":[{i,role,subrole,label,frames:[page URL, ..., URL of the frame that holds it]}]} and then
+// prints one JSON line {"ok":true,"elements":[{i,role,subrole,label,frames:[page URL, ..., URL of the frame that holds it]}]} (the last
+// one "" when the holding document cannot be established) and then
 // does the requests that arrive on stdin, one JSON line each: {"op":"fill","i":n,"value":"…","frames":[…]} | {"op":"press","i":n,"frames":[…]}.
 // The element that was listed is the one acted on, after its frames' URLs are read again. The URLs are WebKit's own (a page cannot fake
 // them). A value arrives on stdin only and no text of a field is ever read out.
@@ -199,15 +200,39 @@ static NSString *pageUrl(AXUIElementRef e) {
   id v = attr(e, CFSTR("AXURL"));
   return [v isKindOfClass:[NSURL class]] ? [v absoluteString] : @"";
 }
+/**
+ * WebKit's number for the document an element really belongs to (the first word of a text marker the element makes); 0 = unknown.
+ * The tree alone does not tell: WebKit can leave a frame's own web area out of it (an <iframe role=none>, as on account.apple.com),
+ * and the frame's fields then hang under the outer page's web area as if they were the page's. Not AXStartTextMarker: that is empty
+ * for what sits in a shadow root.
+ */
+static uint32_t documentOf(AXUIElementRef e) {
+  CFTypeRef marker = NULL;
+  uint32_t n = 0;
+  if (AXUIElementCopyParameterizedAttributeValue(e, CFSTR("AXTextMarkerForIndex"), (__bridge CFTypeRef)@0, &marker) == kAXErrorSuccess && marker) {
+    if (CFGetTypeID(marker) == AXTextMarkerGetTypeID() && AXTextMarkerGetLength((AXTextMarkerRef)marker) >= (CFIndex)sizeof n)
+      memcpy(&n, AXTextMarkerGetBytePtr((AXTextMarkerRef)marker), sizeof n);
+    CFRelease(marker);
+  }
+  return n;
+}
+/** The URLs of the web areas around an element, with "" added when the nearest one is not (or cannot be shown to be) its document. */
+static NSArray *held(AXUIElementRef e, NSArray *areas, uint32_t areaDocument) {
+  return areaDocument && documentOf(e) == areaDocument ? areas : [areas arrayByAddingObject:@""];
+}
 /** The URLs of the web areas around an element, the page's first: read from the element upwards, so it is what holds it now. */
 static NSArray *framesOf(AXUIElementRef e) {
   NSMutableArray *urls = [NSMutableArray array];
   id cur = (__bridge id)e;
+  uint32_t nearest = 0;
   for (int depth = 0; cur && depth < 200; depth++) {
-    if ([string((__bridge AXUIElementRef)cur, kAXRoleAttribute) isEqualToString:@"AXWebArea"]) [urls insertObject:pageUrl((__bridge AXUIElementRef)cur) atIndex:0];
+    if ([string((__bridge AXUIElementRef)cur, kAXRoleAttribute) isEqualToString:@"AXWebArea"]) {
+      if (!urls.count) nearest = documentOf((__bridge AXUIElementRef)cur);
+      [urls insertObject:pageUrl((__bridge AXUIElementRef)cur) atIndex:0];
+    }
     cur = attr((__bridge AXUIElementRef)cur, kAXParentAttribute);
   }
-  return urls;
+  return urls.count ? held(e, urls, nearest) : urls;
 }
 static NSString *labelOf(AXUIElementRef e, NSString *role) {
   if ([role isEqualToString:@"AXStaticText"]) return string(e, kAXValueAttribute);
@@ -224,19 +249,22 @@ static NSString *labelOf(AXUIElementRef e, NSString *role) {
     }
   return [parts componentsJoinedByString:@" | "];
 }
-static void walk(AXUIElementRef e, NSArray *frames, int depth, int *seen, NSMutableArray *rows, NSMutableArray *refs) {
+static void walk(AXUIElementRef e, NSArray *frames, uint32_t document, int depth, int *seen, NSMutableArray *rows, NSMutableArray *refs) {
   if (depth > 80 || ++*seen > 20000 || rows.count >= 1500) return;
   NSString *role = string(e, kAXRoleAttribute);
-  if ([role isEqualToString:@"AXWebArea"]) frames = [frames arrayByAddingObject:pageUrl(e)];
+  if ([role isEqualToString:@"AXWebArea"]) {
+    frames = [frames arrayByAddingObject:pageUrl(e)];
+    document = documentOf(e);
+  }
   static NSSet *wanted;
   if (!wanted) wanted = [NSSet setWithArray:@[ @"AXTextField", @"AXTextArea", @"AXButton", @"AXLink", @"AXCheckBox", @"AXRadioButton", @"AXPopUpButton", @"AXComboBox", @"AXStaticText", @"AXHeading" ]];
   if (frames.count && [wanted containsObject:role]) {
     NSString *label = labelOf(e, role);
-    [rows addObject:@{ @"i": @(rows.count), @"role": role, @"subrole": string(e, kAXSubroleAttribute), @"label": label.length > 200 ? [label substringToIndex:200] : label, @"frames": frames }];
+    [rows addObject:@{ @"i": @(rows.count), @"role": role, @"subrole": string(e, kAXSubroleAttribute), @"label": label.length > 200 ? [label substringToIndex:200] : label, @"frames": held(e, frames, document) }];
     [refs addObject:(__bridge id)e];
     if (![role isEqualToString:@"AXHeading"]) return;
   }
-  for (id child in (NSArray *)attr(e, kAXChildrenAttribute)) walk((__bridge AXUIElementRef)child, frames, depth + 1, seen, rows, refs);
+  for (id child in (NSArray *)attr(e, kAXChildrenAttribute)) walk((__bridge AXUIElementRef)child, frames, document, depth + 1, seen, rows, refs);
 }
 static void say(NSDictionary *d) {
   NSData *j = [NSJSONSerialization dataWithJSONObject:d options:0 error:NULL];
@@ -244,8 +272,7 @@ static void say(NSDictionary *d) {
   fputc('\n', stdout);
   fflush(stdout);
 }
-static int ax(pid_t pid, CGWindowID wid) {
-  if (!AXIsProcessTrusted()) return fail("no Accessibility permission for the app that runs this server");
+static id axWindow(pid_t pid, CGWindowID wid) {
   AXUIElementRef app = AXUIElementCreateApplication(pid);
   AXUIElementSetMessagingTimeout(app, 5);
   id window = nil;
@@ -253,10 +280,51 @@ static int ax(pid_t pid, CGWindowID wid) {
     CGWindowID n = 0;
     if (_AXUIElementGetWindow((__bridge AXUIElementRef)w, &n) == kAXErrorSuccess && n == wid) window = w;
   }
+  CFRelease(app);
+  return window;
+}
+
+// ---------- a native sheet over a window (a file panel, a sign-in offer): it holds back a tab close ----------
+//   vscreen sheet|cancel-sheet <safariPid> <windowId>
+// {"sheet":false} | {"sheet":true,"cancelled":bool,"title":"…"}; cancel-sheet presses the sheet's Cancel and nothing else.
+static void findCancel(AXUIElementRef e, int depth, id *button, NSMutableArray *title) {
+  if (depth > 12) return;
+  NSString *role = string(e, kAXRoleAttribute);
+  if ([role isEqualToString:@"AXSheet"]) {
+    if (!*button) *button = attr(e, kAXCancelButtonAttribute);
+    NSString *d = string(e, kAXDescriptionAttribute);
+    if (d.length) [title addObject:d];
+  }
+  if ([role isEqualToString:@"AXStaticText"] && title.count < 3) [title addObject:string(e, kAXValueAttribute)];
+  if (!*button && [role isEqualToString:@"AXButton"] && [string(e, kAXTitleAttribute) isEqualToString:@"Cancel"]) *button = (__bridge id)e;
+  for (id child in (NSArray *)attr(e, kAXChildrenAttribute)) findCancel((__bridge AXUIElementRef)child, depth + 1, button, title);
+}
+static void say(NSDictionary *d);
+static int cancelSheet(pid_t pid, CGWindowID wid, BOOL press) {
+  if (!AXIsProcessTrusted()) return fail("no Accessibility permission for the app that runs this server");
+  id window = axWindow(pid, wid);
+  if (!window) return fail("the window is not in Safari's accessibility tree");
+  for (id sheet in (NSArray *)attr((__bridge AXUIElementRef)window, kAXChildrenAttribute)) {
+    if (![string((__bridge AXUIElementRef)sheet, kAXRoleAttribute) isEqualToString:@"AXSheet"]) continue;
+    id button = nil;
+    NSMutableArray *title = [NSMutableArray array];
+    findCancel((__bridge AXUIElementRef)sheet, 0, &button, title);
+    BOOL done = press && button && AXUIElementPerformAction((__bridge AXUIElementRef)button, kAXPressAction) == kAXErrorSuccess;
+    NSString *text = [title componentsJoinedByString:@" | "];
+    say(@{ @"sheet": @YES, @"cancelled": @(done), @"title": text.length > 200 ? [text substringToIndex:200] : text });
+    return 0;
+  }
+  say(@{ @"sheet": @NO });
+  return 0;
+}
+
+static int ax(pid_t pid, CGWindowID wid) {
+  if (!AXIsProcessTrusted()) return fail("no Accessibility permission for the app that runs this server");
+  id window = axWindow(pid, wid);
   if (!window) return fail("the window is not in Safari's accessibility tree");
   NSMutableArray *rows = [NSMutableArray array], *refs = [NSMutableArray array];
   int seen = 0;
-  walk((__bridge AXUIElementRef)window, @[], 0, &seen, rows, refs);
+  walk((__bridge AXUIElementRef)window, @[], 0, 0, &seen, rows, refs);
   say(@{ @"ok": @YES, @"elements": rows });
   char *line = NULL;
   size_t size = 0;
@@ -304,9 +372,10 @@ static int ax(pid_t pid, CGWindowID wid) {
 
 int main(int argc, const char **argv) {
   @autoreleasepool {
+    if (argc == 4 && (!strcmp(argv[1], "sheet") || !strcmp(argv[1], "cancel-sheet"))) return cancelSheet(atoi(argv[2]), (CGWindowID)strtoul(argv[3], NULL, 10), argv[1][0] == 'c');
     if (argc == 4 && !strcmp(argv[1], "ax")) return ax(atoi(argv[2]), (CGWindowID)strtoul(argv[3], NULL, 10));
     if (argc == 6 && !strcmp(argv[1], "screen")) return screen(atoi(argv[2]), atoi(argv[3]), argv[4], atof(argv[5]));
     if (argc >= 5 && !strcmp(argv[1], "keys")) return keys(atoi(argv[2]), (CGWindowID)strtoul(argv[3], NULL, 10), argc - 4, argv + 4);
-    return fail("usage: vscreen screen|keys ...");
+    return fail("usage: vscreen screen|keys|ax|sheet|cancel-sheet ...");
   }
 }

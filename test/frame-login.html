@@ -30,7 +30,8 @@
   root.appendChild(form);
   root.addEventListener('input', function (e) {
     st.inputs++;
-    if (e.target.id === 'pass') st.passInputs++;
+    // forgotten once counted: a password still in a field when the page is left makes Safari offer to save it, and come forward for that
+    if (e.target.id === 'pass') { st.passInputs++; clearTimeout(e.target.wipe); e.target.wipe = setTimeout(function (f) { f.value = ''; }, 1500, e.target); }
     // the usual code widget: the focus moves on by itself
     if (e.target.className === 'box' && e.target.value && e.target.nextElementSibling && e.target.nextElementSibling.focus) e.target.nextElementSibling.focus();
     tell();
