@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import { parseTab, pageLoaded, pageNote, wrapJs, parseResult, truncate, hint, focusRefusal, USER_AWAY_SECONDS, backgroundPresses, USER_STEP_JS, USER_STEP_NOTE, frameDecision, frameLoginPlan, pickFrameField, pickFrameBoxes, pickFrameButton, pickFrameControl, screenIsLocked, DIALOG_LOCKED, rowsOfPage, frameElements, frameText, approvalCommand, approvedAnswer, UNKNOWN_DOCUMENT } from "../lib.mjs";
+import { parseTab, pageLoaded, pageNote, wrapJs, parseResult, truncate, hint, focusRefusal, USER_AWAY_SECONDS, backgroundPresses, USER_STEP_JS, USER_STEP_NOTE, frameDecision, frameLoginPlan, pickFrameField, pickFrameBoxes, pickFrameButton, pickFrameControl, screenIsLocked, DIALOG_LOCKED, rowsOfPage, frameElements, frameText, approvalCommand, approvedAnswer, UNKNOWN_DOCUMENT, raisedNote } from "../lib.mjs";
 
 test("parseTab: front by default, so a missing tab never targets a random one", () => {
   assert.deepEqual(parseTab(undefined), { mode: "front", needle: "" });
@@ -431,4 +431,12 @@ test("a field whose document cannot be established is never filled, and never pa
   }
   assert.equal(pickFrameControl(rows, { expected: "apple.com", text: "Email" }).ok, false);
   assert.deepEqual(frameElements(rows).map((e) => [e.frame, e.page]), [["(unknown document)", undefined]]);
+});
+
+test("an undone raise is told to the agent, with what was done about it", () => {
+  assert.match(raisedNote(["front Google Chrome"]), /raised the agent window on its own.*gave Google Chrome the front again/);
+  const behind = raisedNote(["window Finder"]);
+  assert.match(behind, /put the window back behind the others/);
+  assert.doesNotMatch(behind, /front again/);
+  assert.match(raisedNote(["window Code", "front Finder"]), /gave Finder the front again/);
 });

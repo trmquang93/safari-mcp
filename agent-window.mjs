@@ -8,7 +8,7 @@ import { existsSync, readFileSync, writeFileSync, rmSync, statSync, openSync, cl
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AX_LOCKED, USER_AWAY_SECONDS, screenIsLocked } from "./lib.mjs";
+import { AX_LOCKED, USER_AWAY_SECONDS, screenIsLocked, raisedNote } from "./lib.mjs";
 
 // Each server has an agent window of its own (two sessions typing into one window hit each other's tabs): its state is filed under the
 // server's pid. The virtual screen and the lock are shared by the servers. The env overrides let tests keep their state apart.
@@ -23,8 +23,12 @@ const KEEPER = AGENT_FILE + ".cleaner";        // pid of the keeper
 const LOCK = join(dirname(AGENT_FILE), "lock");
 const CREATED = AGENT_FILE + ".created";       // {wid, safari} of the window a server opened: only that one is ever closed
 const WAITING = AGENT_FILE + ".waiting";       // {wid} while the user has a step to do in the window: it stays where it is
+const BUSY = AGENT_FILE + ".busy";             // touched while a tool works on the window; the focus guard lives on its age
+const HOLD = AGENT_FILE + ".hold";             // the guard keeps its hands off: the window is raised on purpose, or shown to the user
+const RAISED = AGENT_FILE + ".raised";         // one line per raise the guard undid, until a tool result has said so
 const userFile = (pid) => AGENT_FILE + ".use-" + pid; // one per server process that uses the window
 const WIDTH = 1920, HEIGHT = 1200, MENU_BAR = 30, LEASE_SECONDS = 120;
+const GUARD_SECONDS = 30; // how long after the last use a page can still raise the window and be undone
 const SCREEN_IDLE_MINUTES = Number(process.env.SAFARI_MCP_SCREEN_IDLE_MINUTES) || 5;
 const CLOSE_IDLE_MINUTES = Number(process.env.SAFARI_MCP_CLOSE_IDLE_MINUTES) || 15;
 const SOURCE = join(dirname(fileURLToPath(import.meta.url)), "vscreen.m");
@@ -116,6 +120,52 @@ const setMinimized = (wid, on) => osa(`    set miniaturized of w to ${on ? "true
 export const isCovered = (wid) => osa('    return do JavaScript "document.visibilityState" in current tab of w', [wid]).then((v) => v === "hidden", () => false);
 const userInSafari = async () => (await safariIsFrontmost()) && !((await userIdleSeconds()) >= USER_AWAY_SECONDS);
 const isWaiting = (wid) => String(readJson(WAITING).wid) === String(wid);
+
+// ---------- the focus guard (vscreen guard) ----------
+let guard = null; // {wid, child, ready}
+/** Watches, from before an action until a while after it, that Safari does not raise itself with the agent window. */
+export async function guardFocus(wid) {
+  if (!wid || wid === "0") return;
+  mkdirSync(dirname(BUSY), { recursive: true });
+  writeFileSync(BUSY, "");
+  if (guard?.wid === String(wid) && guard.child.exitCode === null) return guard.ready;
+  guard?.child.kill();
+  guard = null;
+  try {
+    const bin = await helper(), safari = await safariPid();
+    if (!safari) return;
+    // detached: a raise that follows the server's last call is still undone
+    const child = spawn(bin, ["guard", safari, String(wid), BUSY, String(GUARD_SECONDS), HOLD, RAISED], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+    const ready = new Promise((resolve) => {
+      const done = () => { clearTimeout(timer); child.stdout.destroy(); resolve(); };
+      const timer = setTimeout(done, 2000);
+      child.stdout.once("data", done);
+      child.once("error", done);
+      child.once("close", done);
+    });
+    child.unref();
+    guard = { wid: String(wid), child, ready };
+    await ready;
+  } catch {} // no helper (no Command Line Tools): the tools work, unguarded
+}
+/** A tool is still at work (waiting for the user, a slow page): the guard stays. */
+export const keepGuard = () => { if (guard) try { writeFileSync(BUSY, ""); } catch {} };
+/** Runs something that raises a window on purpose: the guard does not undo it. */
+export async function onPurpose(fn) {
+  writeFileSync(HOLD, "");
+  try { return await fn(); }
+  finally {
+    await sleep(300); // the guard looks every 0.1s: it has to see the hold before it goes
+    if (!existsSync(WAITING)) rmSync(HOLD, { force: true });
+  }
+}
+/** What to tell the agent about raises undone since the last result, or "". */
+export function takeRaised() {
+  const lines = readText(RAISED).split("\n").filter(Boolean);
+  if (!lines.length) return "";
+  rmSync(RAISED, { force: true });
+  return raisedNote(lines);
+}
 
 // ---------- the virtual screen ----------
 /** Our screen, if its process still lives (the command line is checked: a pid can be reused). */
@@ -234,7 +284,7 @@ export function markUsed(wid) {
 /** A window this server has just opened: it is ours to close. */
 export async function markCreated(wid) {
   writeFileSync(CREATED, JSON.stringify({ wid, safari: await safariPid() }));
-  rmSync(WAITING, { force: true });
+  for (const f of [WAITING, HOLD, RAISED]) rmSync(f, { force: true });
   rmSync(AWAY, { force: true });
 }
 
@@ -245,13 +295,14 @@ export async function markCreated(wid) {
  */
 export async function showForUser(wid) {
   writeFileSync(WAITING, JSON.stringify({ wid }));
+  writeFileSync(HOLD, ""); // the window is the user's until they are done
   if (readJson(AWAY).wid) await returnFromNewScreen();
   const { miniaturized } = await windowState(wid);
   if (miniaturized) return "dock";
   if (!(await userInSafari())) await osa("    set index of w to 1", [wid]);
   return "screen";
 }
-export const userDone = () => rmSync(WAITING, { force: true });
+export const userDone = () => { for (const f of [WAITING, HOLD]) rmSync(f, { force: true }); };
 
 /** Servers, other than this process, that are alive and have used the window lately. */
 const otherUsers = () => {
@@ -281,7 +332,7 @@ export async function closeAgentWindow() {
         await osa("    close w", [wid]);
       }
     }
-    for (const f of [AGENT_FILE, CREATED, WAITING, AWAY]) rmSync(f, { force: true });
+    for (const f of [AGENT_FILE, CREATED, WAITING, HOLD, AWAY]) rmSync(f, { force: true });
     await removeScreen();
     return null;
   });
@@ -334,7 +385,7 @@ async function keeper() {
   if (!readdirSync(dirname(AGENT_FILE)).some((n) => n.startsWith(basename(AGENT_FILE) + ".use-"))) forget();
 }
 
-const forget = () => { for (const f of [AGENT_FILE, USED, CREATED, WAITING, AWAY, KEEPER]) rmSync(f, { force: true }); };
+const forget = () => { for (const f of [AGENT_FILE, USED, CREATED, WAITING, HOLD, BUSY, RAISED, AWAY, KEEPER]) rmSync(f, { force: true }); };
 /** At start: whatever is filed under this pid is a dead server's. */
 export function forgetStale() {
   if (!process.env.SAFARI_MCP_AGENT_FILE) forget();

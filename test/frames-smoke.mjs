@@ -65,8 +65,9 @@ async function server() {
   clients.push(client);
   const call = async (name, args = {}) => {
     const r = await client.callTool({ name, arguments: args });
-    const t = r.content.filter((x) => x.type === "text").map((x) => x.text).join("\n");
-    ALL.push(name + " " + JSON.stringify(args) + " => " + t);
+    const texts = r.content.filter((x) => x.type === "text").map((x) => x.text);
+    const t = texts.filter((x) => !x.startsWith("[focus]")).join("\n"); // the focus guard's note is not part of the answer
+    ALL.push(name + " " + JSON.stringify(args) + " => " + texts.join("\n"));
     if (process.env.SMOKE_TRACE) console.log("  >", name, JSON.stringify(args).slice(0, 100), "=>", t.slice(0, 200));
     return { t, isError: !!r.isError };
   };
@@ -136,6 +137,37 @@ try {
   // the document that holds the form, by name: what every tool must report
   const holderOf = (name) => (name.includes("different-domain") || name === "nested frames" ? "id.other.localhost"
     : name === "same-origin frame" || name.startsWith("shadow DOM (") ? "www.site.localhost" : "login.site.localhost");
+  // Nothing may raise Safari: every window that was above the agent window still is, and the frontmost app is the same one. The agent
+  // window is put behind the others first (a window already on top would hide a raise), and leaving the page is part of each case: that is
+  // when Safari offers to save a password.
+  const onScreen = () => JSON.parse(execFileSync("osascript", ["-l", "JavaScript", "-e",
+    'ObjC.import("CoreGraphics");ObjC.import("Foundation");JSON.stringify(ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(17,0))).filter(w=>w.kCGWindowLayer===0).map(w=>String(w.kCGWindowNumber)))']).toString());
+  const quiet = async (what, act) => {
+    const seen = ALL.length;
+    const wid = /agent window: (\d+)/.exec(await ok("safari_tabs"))[1];
+    execFileSync("osascript", ["-e", `tell application "Safari" to set index of (first window whose id is ${wid}) to (count of windows)`]);
+    await new Promise((r) => setTimeout(r, 700));
+    const stack = onScreen(), app = front(), over = stack.slice(0, stack.indexOf(wid));
+    assert.ok(stack.includes(wid) && over.length, "no other window over the agent window: the check would say nothing");
+    await act();
+    await new Promise((r) => setTimeout(r, 2500));
+    const now = onScreen();
+    await ok("safari_tabs"); // a raise that came after the act is told with the next result
+    for (const line of ALL.slice(seen).join("\n").split("\n").filter((l) => l.startsWith("[focus]"))) console.log("  (" + what + ") " + line);
+    assert.equal(front(), app, what + ": the frontmost app changed");
+    assert.deepEqual(over.filter((id) => now.includes(id) && now.indexOf(id) > now.indexOf(wid)), [], what + ": the agent window was raised over these windows");
+  };
+  for (const [name, kind, field, typed] of [["a text field", "text", "Email", "made-up@example.invalid"], ["a password", "password", "Password", TYPED]]) {
+    await check("window stays behind: fill " + name + " in a hidden frame, then leave the page", async () => {
+      await open(hiddenTop(login("id.other.localhost") + "?keep=1"));
+      await quiet("the fill", async () => {
+        const r = await request({ frame: "any", text: field }, kind, typed);
+        assert.deepEqual([r.ok, r.filled], [true, true], JSON.stringify(r));
+      });
+      await quiet("leaving the page", () => ok("safari_open", { url: login("www.site.localhost") + "?left=" + kind, mode: "same_tab", tab }));
+    });
+  }
+
   for (const [name, url, third] of layouts) {
     const host = holderOf(name);
     await check("keychain fill, " + name, async () => {

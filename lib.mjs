@@ -789,6 +789,14 @@ export function backgroundPresses(key, modifiers, repeat) {
 
 // ---------- the locked screen ----------
 /** From `ioreg -n Root -d1`. */
+/** lines: what vscreen guard wrote, "front <app>" (Safari had taken the front) or "window <app>" (the window had got over others). */
+export function raisedNote(lines) {
+  const app = (l) => l.slice(l.indexOf(" ") + 1);
+  const taken = lines.find((l) => l.startsWith("front "));
+  return "[focus] Safari raised the agent window on its own (a sign-in or passkey offer, \"Save Password?\", or the page asked for focus). " +
+    (taken ? "The server put the window back behind and gave " + app(taken) + " the front again." : "The server put the window back behind the others.") +
+    " Such a sheet may still be open in the window.";
+}
 export const screenIsLocked = (ioreg) => /"CGSSessionScreenIsLocked"\s*=\s*Yes/.test(String(ioreg));
 export const AX_LOCKED = "The Mac's screen is locked: frames and shadow roots are reached through the accessibility tree, which Safari does not give out until it is unlocked. Nothing was typed or clicked. Only the user can unlock it.";
 export const DIALOG_LOCKED = "The Mac's screen is locked: Safari's dialogs cannot be seen or pressed until it is unlocked, so one may well be open and blocking. Only the user can unlock it; then call safari_dialog again.";

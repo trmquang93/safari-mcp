@@ -36,24 +36,102 @@ static int fail(const char *why) { fprintf(stderr, "%s\n", why); return 2; }
 static id attr(AXUIElementRef e, CFStringRef name);
 static NSString *string(AXUIElementRef e, CFStringRef name);
 
-static int screen(int width, int height, const char *lease, double grace) {
+static CGVirtualDisplay *virtualDisplay(NSString *name, unsigned int product, unsigned int serial, int width, int height) {
   CGVirtualDisplayDescriptor *d = [CGVirtualDisplayDescriptor new];
   d.queue = dispatch_get_main_queue();
-  d.name = @"safari-mcp";
+  d.name = name;
   d.vendorID = 0x5afa;
-  d.productID = 0x0001;
-  unsigned int serial = 1; // one per lease file, so that two screens can exist and macOS keeps one arrangement for each
-  for (const char *c = lease; *c; c++) serial = serial * 31 + (unsigned char)*c;
+  d.productID = product;
   d.serialNum = serial;
   d.maxPixelsWide = width;
   d.maxPixelsHigh = height;
   d.sizeInMillimeters = CGSizeMake(width * 0.25, height * 0.25);
-  CGDirectDisplayID main = CGMainDisplayID();
   CGVirtualDisplay *display = [[CGVirtualDisplay alloc] initWithDescriptor:d];
-  if (!display) return fail("macOS did not create a virtual display");
   CGVirtualDisplaySettings *s = [CGVirtualDisplaySettings new];
   s.modes = @[ [[CGVirtualDisplayMode alloc] initWithWidth:width height:height refreshRate:60] ];
-  if (![display applySettings:s]) return fail("macOS refused the virtual display's mode");
+  return [display applySettings:s] ? display : nil;
+}
+
+// ---------- the focus guard: Safari raises itself (a sign-in offer, "Save Password?", a page's focus) and nobody asked it to ----------
+//   vscreen guard <safariPid> <windowId> <usedFile> <graceSeconds> <holdFile> <noteFile>
+// While the agent window is being used (usedFile was touched within graceSeconds) it remembers the frontmost app and the windows above
+// the agent window. Safari coming forward with that window, or that window getting over one of those, without the user's click or
+// Command key, is undone: the window goes behind, the app gets the front back, and a line in noteFile says so. holdFile: hands off.
+static NSArray *ordinaryWindows(void) { // front first
+  NSMutableArray *found = [NSMutableArray array];
+  for (NSDictionary *w in (NSArray *)CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID)))
+    if ([w[(id)kCGWindowLayer] intValue] == 0) [found addObject:w];
+  return found;
+}
+static BOOL userSwitched(double within) {
+  CGEventSourceStateID s = kCGEventSourceStateCombinedSessionState; // keys posted to a process do not count in it
+  return CGEventSourceSecondsSinceLastEventType(s, kCGEventLeftMouseDown) < within || CGEventSourceSecondsSinceLastEventType(s, kCGEventFlagsChanged) < within;
+}
+static int guard(pid_t safari, CGWindowID window, const char *used, double grace, const char *hold, const char *note) {
+  NSRunningApplication *before = nil;
+  NSSet *over = nil;
+  NSDate *clean = nil;
+  BOOL handsOff = YES; // until a first look finds nothing wrong
+  printf("{\"watching\":true}\n");
+  fflush(stdout);
+  signal(SIGPIPE, SIG_IGN);
+  for (;;) {
+    @autoreleasepool {
+      [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+      struct stat st;
+      if (stat(used, &st) != 0 || [NSDate date].timeIntervalSince1970 - st.st_mtimespec.tv_sec > grace) break;
+      NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+      NSMutableSet *above = [NSMutableSet set];
+      BOOL shown = NO, safariTop = NO, safariSeen = NO;
+      BOOL raised = NO; // one of those that were over it is now under it
+      for (NSDictionary *w in ordinaryWindows()) {
+        NSNumber *n = w[(id)kCGWindowNumber];
+        if (n.unsignedIntValue == window) { shown = YES; safariTop = !safariSeen; }
+        else if ([w[(id)kCGWindowOwnerPID] intValue] == safari) safariSeen = YES;
+        else if (!shown) [above addObject:n];
+        else if ([over containsObject:n]) raised = YES;
+      }
+      BOOL taken = front.processIdentifier == safari && before && safariTop;
+      if (access(hold, F_OK) == 0) handsOff = YES;
+      else if (!taken && !raised) {
+        handsOff = NO;
+        before = front.processIdentifier == safari ? nil : front;
+        over = shown ? above : nil;
+        clean = [NSDate date];
+      } else if (!handsOff && userSwitched(-clean.timeIntervalSinceNow + 1)) handsOff = YES; // their doing: left as it is
+      else if (!handsOff) {
+        if (taken) {
+          AXUIElementRef app = AXUIElementCreateApplication(before.processIdentifier);
+          AXUIElementSetAttributeValue(app, kAXFrontmostAttribute, kCFBooleanTrue);
+          CFRelease(app);
+        }
+        NSString *lower = [NSString stringWithFormat:@"tell application \"Safari\" to set index of (first window whose id is %u) to (count of windows)", window];
+        [[[NSAppleScript alloc] initWithSource:lower] executeAndReturnError:NULL];
+        FILE *f = fopen(note, "a");
+        if (f) { fprintf(f, "%s %s\n", taken ? "front" : "window", before.localizedName.UTF8String ?: "the app in front"); fclose(f); }
+        handsOff = YES; // once: a second raise is only undone after a look that found all well
+      }
+    }
+  }
+  return 0;
+}
+
+static int screen(int width, int height, const char *lease, double grace) {
+  unsigned int serial = 1; // one per lease file, so that two screens can exist and macOS keeps one arrangement for each
+  for (const char *c = lease; *c; c++) serial = serial * 31 + (unsigned char)*c;
+  CGDirectDisplayID main = CGMainDisplayID();
+  // With no monitor attached the only screen is a placeholder of macOS's own, which it drops as soon as another screen appears: ours
+  // would then be the main one and take every window. A screen of the same size takes the placeholder's place first.
+  __attribute__((objc_precise_lifetime)) CGVirtualDisplay *standIn = nil;
+  if (CGDisplayVendorNumber(main) == 'unkn') { // kDisplayVendorIDUnknown
+    CGSize size = CGDisplayBounds(main).size;
+    standIn = virtualDisplay(@"safari-mcp main", 0x0002, serial, (int)size.width, (int)size.height);
+    if (!standIn) return fail("macOS did not create the stand-in for a Mac with no monitor");
+    [NSThread sleepForTimeInterval:1];
+    main = CGMainDisplayID();
+  }
+  __attribute__((objc_precise_lifetime)) CGVirtualDisplay *display = virtualDisplay(@"safari-mcp", 0x0001, serial, width, height);
+  if (!display) return fail("macOS did not create the virtual display");
   CGDirectDisplayID id = display.displayID;
   // Off the bottom-right corner of the user's screens: it touches by a corner only, so the pointer does not wander into it.
   [NSThread sleepForTimeInterval:0.5];
@@ -81,7 +159,6 @@ static int screen(int width, int height, const char *lease, double grace) {
     struct stat st;
     if (stat(lease, &st) != 0 || [NSDate date].timeIntervalSince1970 - st.st_mtimespec.tv_sec > grace) break;
   }
-  (void)display;
   return 0;
 }
 
@@ -346,7 +423,16 @@ static int ax(pid_t pid, CGWindowID wid) {
         // the secret itself never travels as keystrokes.
         BOOL secure = [string(e, kAXSubroleAttribute) isEqualToString:@"AXSecureTextField"];
         NSString *put = secure ? [value stringByAppendingString:@"x"] : value;
-        AXUIElementSetAttributeValue(e, kAXFocusedAttribute, kCFBooleanTrue);
+        // Never set kAXFocused: WebKit answers it by asking Safari for the window's focus, and Safari raises itself for that. A press is a
+        // click inside the page (what lets a frame of another origin take focus) and a selection puts the caret in the field.
+        AXUIElementPerformAction(e, kAXPressAction);
+        CFRange all = CFRangeMake(0, string(e, kAXValueAttribute).length);
+        AXValueRef selection = AXValueCreate(kAXValueCFRangeType, &all);
+        AXUIElementSetAttributeValue(e, kAXSelectedTextRangeAttribute, selection);
+        CFRelease(selection);
+        usleep(100000);
+        // WebKit types the value wherever the focus is: never without having it on this field
+        if (![attr(e, kAXFocusedAttribute) isEqual:@YES]) { say(@{ @"ok": @NO, @"error": @"the field did not take the focus; nothing was typed" }); continue; }
         AXError err = AXUIElementSetAttributeValue(e, kAXValueAttribute, (__bridge CFTypeRef)put);
         usleep(150000);
         BOOL told = YES;
@@ -374,8 +460,9 @@ int main(int argc, const char **argv) {
   @autoreleasepool {
     if (argc == 4 && (!strcmp(argv[1], "sheet") || !strcmp(argv[1], "cancel-sheet"))) return cancelSheet(atoi(argv[2]), (CGWindowID)strtoul(argv[3], NULL, 10), argv[1][0] == 'c');
     if (argc == 4 && !strcmp(argv[1], "ax")) return ax(atoi(argv[2]), (CGWindowID)strtoul(argv[3], NULL, 10));
+    if (argc == 8 && !strcmp(argv[1], "guard")) return guard(atoi(argv[2]), (CGWindowID)strtoul(argv[3], NULL, 10), argv[4], atof(argv[5]), argv[6], argv[7]);
     if (argc == 6 && !strcmp(argv[1], "screen")) return screen(atoi(argv[2]), atoi(argv[3]), argv[4], atof(argv[5]));
     if (argc >= 5 && !strcmp(argv[1], "keys")) return keys(atoi(argv[2]), (CGWindowID)strtoul(argv[3], NULL, 10), argc - 4, argv + 4);
-    return fail("usage: vscreen screen|keys|ax|sheet|cancel-sheet ...");
+    return fail("usage: vscreen screen|keys|ax|guard|sheet|cancel-sheet ...");
   }
 }

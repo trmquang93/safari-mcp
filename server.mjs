@@ -14,7 +14,7 @@ import { parseTab, pageLoaded, wrapJs, wrapJsAsync, pollJs, needsAsync, KEY_CODE
 import { hostOf, siteKey, loginHostDecision, pageDestinationDecision, actionDecision, redact, toAsciiJs, appleScriptString, LOGIN_PROBE_JS, loginFillJs } from "./lib.mjs";
 import { focusRefusal, backgroundPresses, USER_STEP_JS, USER_STEP_NOTE } from "./lib.mjs";
 import { SHOW_FRAMES_JS, HIDE_FRAMES_JS, UNKNOWN_DOCUMENT, rowsOfPage, inFrame, frameLoginPlan, pickFrameField, pickFrameBoxes, pickFrameButton, pickFrameControl, frameElements, frameText, approvalCommand, approvedAnswer, REACTED_JS, NO_REACTION_NOTE } from "./lib.mjs";
-import { AGENT_FILE, markUsed, markCreated, touchUsed, bringToNewScreen, returnFromNewScreen, isCovered, showForUser, userDone, closeAgentWindow, release, sendKeysInBackground, userIdleSeconds, safariIsFrontmost, openAx, cancelSheet, otherAgentWindows, forgetStale, screenLocked } from "./agent-window.mjs";
+import { AGENT_FILE, markUsed, markCreated, touchUsed, bringToNewScreen, returnFromNewScreen, isCovered, showForUser, userDone, closeAgentWindow, release, sendKeysInBackground, userIdleSeconds, safariIsFrontmost, openAx, cancelSheet, otherAgentWindows, forgetStale, screenLocked, guardFocus, keepGuard, onPurpose, takeRaised } from "./agent-window.mjs";
 import { listLogins, readPassword } from "./keychain.mjs";
 import { askHub } from "./secrets.mjs";
 
@@ -80,6 +80,7 @@ async function ensureAgent({ create = false } = {}) {
     await markCreated(id);
   }
   markUsed(id);
+  await guardFocus(id);
   return id;
 }
 
@@ -131,7 +132,10 @@ const tabArgs = async (tab) => {
   const { mode, needle } = parseTab(tab);
   const own = mode === "front" || mode === "agent";
   const id = own ? await ensureAgent() : storedAgentId() || "0";
-  if (!own) touchUsed();
+  if (!own) {
+    touchUsed();
+    await guardFocus(id); // a url/title spec may well be a tab of the agent window
+  }
   return [mode, needle, mode === "url" || mode === "title" ? [id, ...otherAgentWindows()].join(" ") : id];
 };
 
@@ -180,6 +184,20 @@ const USE_FOR = "Prefer this server for any real-world website or service (GitHu
 const CREDENTIALS = " When a site needs a sign-in, use keychain_fill_login (saved logins, filled inside the server); when you need a password, token or code from the user, use secret_request, never ask them to paste it into the chat. These tools never return the secret.";
 const BACKGROUND = " Never bring Safari or any window to the front (no osascript activate, open -a Safari, bring_to_front or foreground delivery). The agent window is a normal window on the user's screen, opened by safari_open behind their windows, and you work in it without focus. When a step only the user can do comes up (sign-in, password, 2FA, captcha, consent), do not give up or work around it: call safari_window action=show, tell them what to do in that window (they click Safari in the Dock), and action=done once they are done. Safari does not paint a covered or minimised window: when a screenshot is blank or a menu/dialog does not open, call safari_bring_to_new_screen, and safari_return_from_new_screen afterwards. When your browser work is finished, call safari_window action=close.";
 const server = new McpServer({ name: "safari-mcp", version: "0.3.0" }, { instructions: USE_FOR + CREDENTIALS + BACKGROUND });
+
+// Every tool keeps the focus guard alive while it works, and says when the guard had to undo a raise.
+const registerTool = server.registerTool.bind(server);
+server.registerTool = (name, spec, handler) => registerTool(name, spec, async (...a) => {
+  const beat = setInterval(keepGuard, 5000);
+  try {
+    const r = await handler(...a);
+    const note = takeRaised();
+    return note ? { ...r, content: [...r.content, { type: "text", text: note }] } : r;
+  } finally {
+    clearInterval(beat);
+    keepGuard();
+  }
+});
 
 // Tools that safari_batch can run as steps (step name = tool name without "safari_"): registered normally, and kept here with their input shape.
 const BATCHABLE = new Set(["open", "js", "read", "elements", "click", "type", "upload", "press", "dialog", "wait", "screenshot", "set_caret", "select_text", "edit_text", "bring_to_new_screen", "return_from_new_screen"]);
@@ -356,9 +374,9 @@ server.registerTool("safari_select_tab", {
   if (!raise) return text(`${wi}:${ti}`);
   if (focusRefusal("raise", await userIdleSeconds(), ""))
     return text(`${wi}:${ti} (selected, not raised: the user is at the Mac. For a covered agent window use safari_bring_to_new_screen; if the user must act there use safari_window show)`);
-  await osa(`on run argv
+  await onPurpose(() => osa(`on run argv
   tell application "Safari" to set index of (first window whose id is (item 1 of argv as integer)) to 1
-end run`, [wid]);
+end run`, [wid]));
   return text(`1:${ti}`);
 }));
 
@@ -779,8 +797,10 @@ server.registerTool("safari_native_key", {
   }
   if (!allowForeground) throw new Error("This keystroke cannot be sent in the background (" + why + "). Prefer safari_click / safari_set_caret / safari_edit_text / safari_press. allowForeground=true raises Safari and uses the keyboard, once the user is away.");
   await assertUserAway("a real keystroke", "safari_click / safari_set_caret / safari_edit_text / safari_press work inside the page");
-  // Remember what the user had in front so it can be put back afterwards.
-  const [prevApp, prevWin, prevTab] = (await osa(`
+  // Safari is raised on purpose here: the focus guard keeps out of it.
+  return onPurpose(async () => {
+    // Remember what the user had in front so it can be put back afterwards.
+    const [prevApp, prevWin, prevTab] = (await osa(`
 set tb to character id 9
 tell application "System Events" to set fa to name of first application process whose frontmost is true
 tell application "Safari"
@@ -792,10 +812,10 @@ tell application "Safari"
   end if
 end tell
 return fa & tb & wid & tb & cti`)).split("\t");
-  let targetWin = "";
-  try {
-    // The keystroke goes to the front window's current tab: make sure it is the requested one.
-    const sel = FIND_TAB + `
+    let targetWin = "";
+    try {
+      // The keystroke goes to the front window's current tab: make sure it is the requested one.
+      const sel = FIND_TAB + `
 on run argv
   set loc to my findTab(item 1 of argv, item 2 of argv, item 3 of argv)
   tell application "Safari"
@@ -805,20 +825,20 @@ on run argv
     return id of window (item 1 of loc)
   end tell
 end run`;
-    targetWin = await osa(sel, await tabArgs(t));
-    // Never type into whatever else is in front: Safari must be frontmost and the page must have focus.
-    await new Promise((r) => setTimeout(r, 250));
-    const front = await osa('tell application "System Events" to name of first application process whose frontmost is true');
-    if (front !== "Safari") throw new Error(`Safari did not come to the front (frontmost is ${front}); no keystroke sent.`);
-    if (!(await runJs(t, "return document.hasFocus()", { statements: true }))) throw new Error("The page does not have keyboard focus; no keystroke sent.");
-    const code = KEY_CODES[key.toLowerCase()];
-    const using = modifiers.length ? ` using {${modifiers.map((m) => m + " down").join(", ")}}` : "";
-    const body = code !== undefined ? `key code ${code}${using}` : `keystroke ${J(key)}${using}`;
-    const n = Math.max(1, Math.min(50, repeat | 0));
-    await osa(`delay 0.3\ntell application "System Events"\n  repeat ${n} times\n    ${body}\n    delay 0.15\n  end repeat\nend tell`);
-    return text(sent());
-  } finally {
-    await osa(`
+      targetWin = await osa(sel, await tabArgs(t));
+      // Never type into whatever else is in front: Safari must be frontmost and the page must have focus.
+      await new Promise((r) => setTimeout(r, 250));
+      const front = await osa('tell application "System Events" to name of first application process whose frontmost is true');
+      if (front !== "Safari") throw new Error(`Safari did not come to the front (frontmost is ${front}); no keystroke sent.`);
+      if (!(await runJs(t, "return document.hasFocus()", { statements: true }))) throw new Error("The page does not have keyboard focus; no keystroke sent.");
+      const code = KEY_CODES[key.toLowerCase()];
+      const using = modifiers.length ? ` using {${modifiers.map((m) => m + " down").join(", ")}}` : "";
+      const body = code !== undefined ? `key code ${code}${using}` : `keystroke ${J(key)}${using}`;
+      const n = Math.max(1, Math.min(50, repeat | 0));
+      await osa(`delay 0.3\ntell application "System Events"\n  repeat ${n} times\n    ${body}\n    delay 0.15\n  end repeat\nend tell`);
+      return text(sent());
+    } finally {
+      await osa(`
 on run argv
   tell application "Safari"
     try
@@ -833,7 +853,8 @@ on run argv
   end tell
   if item 1 of argv is not "Safari" then tell application (item 1 of argv) to activate
 end run`, [prevApp, prevWin, prevTab, targetWin]).catch(() => {});
-  }
+    }
+  });
 })));
 
 // A JavaScript alert/confirm/prompt/beforeunload dialog is drawn by Safari itself (not by the page), so no page script can

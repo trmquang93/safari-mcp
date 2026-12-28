@@ -5,6 +5,7 @@
 <script>
   // ?mode=both (default) | two (username, then password) | shadow (the form in a closed shadow root) | otp (six one-character boxes)
   var mode = new URLSearchParams(location.search).get('mode') || 'both';
+  var keep = new URLSearchParams(location.search).has('keep');
   var st = { user: '', pass: 0, passHash: 0, code: 0, codeHash: 0, inputs: 0, passInputs: 0, clicks: 0, step: 1 };
   function hash(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return h; }
   var root = document.getElementById('root');
@@ -31,7 +32,8 @@
   root.addEventListener('input', function (e) {
     st.inputs++;
     // forgotten once counted: a password still in a field when the page is left makes Safari offer to save it, and come forward for that
-    if (e.target.id === 'pass') { st.passInputs++; clearTimeout(e.target.wipe); e.target.wipe = setTimeout(function (f) { f.value = ''; }, 1500, e.target); }
+    // keep=1 leaves it there, for the check of what happens when such a page is left
+    if (e.target.id === 'pass') { st.passInputs++; clearTimeout(e.target.wipe); if (!keep) e.target.wipe = setTimeout(function (f) { f.value = ''; }, 1500, e.target); }
     // the usual code widget: the focus moves on by itself
     if (e.target.className === 'box' && e.target.value && e.target.nextElementSibling && e.target.nextElementSibling.focus) e.target.nextElementSibling.focus();
     tell();
