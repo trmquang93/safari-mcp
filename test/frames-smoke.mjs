@@ -1,5 +1,5 @@
 // Real Safari: signing in through frames and shadow DOM, on loopback fixtures only. No real site, account, keychain or password:
-// /usr/bin/security is a stand-in script, and a stand-in hub answers the approval/secret dialog by running the command it is given,
+// /usr/bin/security is a stand-in script, and a stand-in hub answers the approval dialog by running the command it is given,
 // as the real hub does. Opens agent windows of its own, never raises Safari.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -21,9 +21,7 @@ const fx = await frameFixture();
 const dir = mkdtempSync(join(tmpdir(), "smcp-fr-"));
 const hash = (s) => [...s].reduce((h, c) => (Math.imul(h, 31) + c.charCodeAt(0)) | 0, 0);
 const PW = "Pw-" + randomBytes(6).toString("hex") + "'\"\\$é";
-const TYPED = "Typed-" + randomBytes(6).toString("hex");
-const CODE = String(100000 + (randomBytes(3).readUIntBE(0, 3) % 900000));
-const SECRETS = [PW, TYPED, CODE];
+const SECRETS = [PW];
 
 // ---- stand-in for /usr/bin/security: one saved login per site ----
 const LOGINS = { "site.localhost": "site-user", "other.localhost": "other-user" };
@@ -94,7 +92,7 @@ if (inFront && (await screenLocked())) {
   process.exit(2);
 }
 // SMOKE_ONLY=<regex> runs the checks it matches; SMOKE_STOP_IF_SAFARI=1 (someone is at the Mac) runs nothing more once Safari is frontmost
-const only = new RegExp(process.env.SMOKE_ONLY || (inFront ? "^keychain fill|^secret_request|no secret" : ""));
+const only = new RegExp(process.env.SMOKE_ONLY || (inFront ? "^keychain fill|no secret" : ""));
 const check = async (name, fn) => {
   if (!only.test(name)) return;
   if (process.env.SMOKE_STOP_IF_SAFARI === "1" && /Safari/.test(front() + [...fronts].join())) { results.push("FAIL " + name + ": not run, Safari is frontmost"); return console.log(results.at(-1)); }
@@ -138,9 +136,6 @@ const reportedBy = async (host, inFrame) => {
 const state = async () => { await new Promise((r) => setTimeout(r, 300)); return JSON.parse(await ok("safari_js", { code: "window.__frame||null", tab })); };
 const login = (host, mode) => fx.url(host, "frame-login.html" + (mode ? "?mode=" + mode : ""));
 const fill = async (args = {}) => JSON.parse(await ok("keychain_fill_login", { tab, ...args }));
-// what every prompt must say for itself (the schema insists)
-const SAY = { label: "fixture password", belongs_to: "safari-mcp test fixture", after: "Types it into the fixture page" };
-const request = async (target, kind = "password", typed = TYPED) => { answer = typed; return JSON.parse(await ok("secret_request", { ...SAY, kind, target: { type: "page", tab, ...target } })); };
 
 try {
   const layouts = [
@@ -178,14 +173,15 @@ try {
     assert.equal(front(), app, what + ": the frontmost app changed");
     assert.deepEqual(over.filter((id) => now.includes(id) && now.indexOf(id) > now.indexOf(wid)), [], what + ": the agent window was raised over these windows");
   };
-  for (const [name, kind, field, typed] of [["a text field", "text", "Email", "made-up@example.invalid"], ["a password", "password", "Password", TYPED]]) {
+  for (const [name, mode, filled] of [["the username", "two", ["username"]], ["a password", "", ["username", "password"]]]) {
     await check("window stays behind: fill " + name + " in a hidden frame, then leave the page", async () => {
-      await open(hiddenTop(login("id.other.localhost") + "?keep=1"));
+      await open(hiddenTop(login("id.other.localhost", mode) + (mode ? "&" : "?") + "keep=1"));
+      answer = "ok";
       await quiet("the fill", async () => {
-        const r = await request({ frame: "any", text: field }, kind, typed);
-        assert.deepEqual([r.ok, r.filled], [true, true], JSON.stringify(r));
+        const r = await fill();
+        assert.deepEqual([r.ok, r.filled], [true, filled], JSON.stringify(r));
       });
-      await quiet("leaving the page", () => ok("safari_open", { url: login("www.site.localhost") + "?left=" + kind, mode: "same_tab", tab }));
+      await quiet("leaving the page", () => ok("safari_open", { url: login("www.site.localhost") + "?left=" + filled.length, mode: "same_tab", tab }));
     });
   }
 
@@ -203,16 +199,6 @@ try {
       const s = await state();
       assert.deepEqual([s.user, s.pass, s.passHash], [user, PW.length, hash(PW)]);
       assert.ok(s.passInputs > 0, "the page must get an input event for the password, or it never learns the value");
-    });
-    await check("secret_request, " + name, async () => {
-      await open(url());
-      asked.length = 0;
-      const r = await request({ frame: "any", text: "Password" });
-      assert.deepEqual([r.ok, r.filled, r.host], [true, true, host], JSON.stringify(r));
-      assert.match(asked[0].command, new RegExp("^# Types it into the frame from http://" + r.host.replace(/\./g, "\\.") + ":\\d+\\n# on the page http://"));
-      assert.equal(/WARNING/.test(asked[0].command), third);
-      const s = await state();
-      assert.deepEqual([s.passHash, s.passInputs > 0], [hash(TYPED), true]);
     });
     await check("read and click, " + name, async () => {
       await open(url());
@@ -233,12 +219,6 @@ try {
     await check("reports the frame's own address, " + name, async () => {
       await open(url());
       await reportedBy(holder, true);
-      asked.length = 0;
-      const r = await request({ frame: "any", text: "Email" }, "text", "made-up@example.invalid");
-      assert.deepEqual([r.ok, r.filled, r.host], [true, true, holder], JSON.stringify(r));
-      assert.match(asked[0].command, new RegExp("^# Types it into the frame from http://" + holder.replace(/\./g, "\\.") + ":\\d+\\n# on the page http://www\\.site"));
-      assert.equal(/WARNING/.test(asked[0].command), third);
-      assert.equal((await state()).user, "made-up@example.invalid");
       assert.equal(await roleOfFrame(), "none", "the page gets its attribute back");
     });
     if (mode === "two") await check("keychain fill, username step, " + name, async () => {
@@ -249,6 +229,7 @@ try {
       assert.equal(asked.length, third ? 1 : 0, "the owner is asked exactly for another site's frame");
       if (third) assert.match(asked[0].command, /^# APPROVE\?[^\n]*from http:\/\/id\.other\.localhost:\d+\n/);
       assert.equal((await state()).user, third ? "other-user" : "site-user");
+      assert.equal(await roleOfFrame(), "none", "the page gets its attribute back");
       await ok("safari_click", { frame: holder, text: "Continue", tab });
       assert.equal((await state()).clicks, 1);
     });
@@ -260,7 +241,6 @@ try {
       await open(fx.top(hiddenTop(login("id.other.localhost", mode), "wrap.third.localhost")));
       asked.length = 0; answer = "ok";
       await fails("keychain_fill_login", { tab }, /cannot be established/);
-      await fails("secret_request", { ...SAY, kind: "text", target: { type: "page", tab, frame: "any", text: "Email" } }, /cannot be established/);
       assert.equal(asked.length, 0, "the owner is not asked about an address nobody knows");
       assert.match(await ok("safari_elements", { frames: true, tab }), /"label":"Email or account","frame":"\(unknown document\)"/);
       assert.equal((await state())?.user ?? "", "");
@@ -283,10 +263,6 @@ try {
       assert.deepEqual([r.ok, r.status], [false, "not_approved"], JSON.stringify(r));
       assert.equal((await state()).pass, 0);
     }
-    answer = null;
-    const r = JSON.parse(await ok("secret_request", { ...SAY, target: { type: "page", tab, frame: "any", text: "Password" } }));
-    assert.equal(r.status, "cancelled");
-    assert.equal((await state()).pass, 0);
   });
 
   await check("saved login of the page's site into a third-party frame, after approval", async () => {
@@ -309,22 +285,6 @@ try {
     assert.deepEqual([two.step, two.filled], ["password", ["password"]], JSON.stringify(two));
     assert.equal((await state()).passHash, hash(PW));
   });
-
-  for (const [name, url] of [["in a different-domain frame", () => fx.top(login("id.other.localhost", "otp"))], ["in the page", () => login("www.site.localhost", "otp")]]) {
-    await check("split one-time-code boxes " + name, async () => {
-      for (const target of [{ boxes: 6, text: "Digit 1" }, { boxes: 6 }]) {
-        await open(url() + "&n=" + (target.text ? 1 : 2));
-        const r = await request({ ...target, frame: "any" }, "otp", CODE);
-        assert.equal(r.ok, true, JSON.stringify(r));
-        const s = await state();
-        assert.deepEqual([s.code, s.codeHash], [6, hash(CODE)]);
-      }
-      await open(url() + "&n=3");
-      const r = await request({ boxes: 6 }, "otp", "12");
-      assert.equal(r.status, "refused");
-      assert.equal((await state()).code, 0);
-    });
-  }
 
   await check("click: a disabled button is an error, a dead one is reported", async () => {
     await open(login("www.site.localhost"));
@@ -360,7 +320,6 @@ try {
     await fails("safari_read", { tab: "url:mine=b" }, /No Safari tab matches/);
     const ref = /^(\d+:\d+)\b.*mine=b/m.exec(tabs)[1];
     await fails("keychain_fill_login", { tab: ref }, /another session's agent window/);
-    await fails("secret_request", { ...SAY, target: { type: "page", tab: ref, selector: "#pass" } }, /another session's agent window/);
     assert.match(await b.ok("safari_js", { code: "location.search" }), /mine=b/);
     assert.match(await ok("safari_js", { code: "location.search", tab }), /mine=a/);
     await b.ok("safari_window", { action: "close" });

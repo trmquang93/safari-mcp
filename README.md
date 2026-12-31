@@ -4,7 +4,7 @@ MCP server (stdio) that drives your real, logged-in Safari through `osascript`. 
 
 **When to use it.** Prefer it for any real-world website or service (GitHub, dashboards, admin consoles, web apps you are signed in to): it is your real Safari, so logins and cookies already work. An agent app's built-in preview browser is isolated from those logins; keep it for localhost and dev servers only, even when the host app calls that browser its default. The server says this in its MCP `instructions` and in the `safari_open` and `safari_tabs` descriptions.
 
-**Background by default.** It works in its own Safari window (the "agent window", created on first use and sent behind your windows). **Every server (session) has its own**, so two agents never type into each other's tabs: ids are kept in `~/.local/share/safari-mcp/agents/<pid>`, `url:` / `title:` never match another session's window, and the secret tools refuse it even by `window:tab`. `safari_open`, `safari_screenshot`, `safari_select_tab` and every default tab (`front`) act only inside that window, so your windows and current tabs are never switched. Same Safari profile, so your logins apply. Nothing may take the screen while you are at the Mac (see below).
+**Background by default.** It works in its own Safari window (the "agent window", created on first use and sent behind your windows). **Every server (session) has its own**, so two agents never type into each other's tabs: ids are kept in `~/.local/share/safari-mcp/agents/<pid>`, `url:` / `title:` never match another session's window, and `keychain_fill_login` refuses it even by `window:tab`. `safari_open`, `safari_screenshot`, `safari_select_tab` and every default tab (`front`) act only inside that window, so your windows and current tabs are never switched. Same Safari profile, so your logins apply. Nothing may take the screen while you are at the Mac (see below).
 
 ## Focus: only what takes your screen or keyboard waits
 Everything else runs while you work. "At the Mac" = keyboard/mouse input in the last 5 minutes (unknown counts as at the Mac). While you are, these are refused, with another route in the error:
@@ -12,7 +12,7 @@ Everything else runs while you work. "At the Mac" = keyboard/mouse input in the 
 | Refused | Why it takes focus | Route meanwhile |
 |---|---|---|
 | `safari_native_key` through System Events (`allowForeground`): punctuation, command/control shortcuts, your own windows, or no Accessibility permission | raises Safari, types with your keyboard | on agent-window tabs, named keys, letters and digits go **in the background** (no focus change, no flag needed) |
-| password submit (`keychain_fill_login submit`, `secret_request` with `submit`/`click`) | Safari comes forward with its Save Password sheet | fill without submitting, then `safari_window show`. With Safari's AutoFill of user names and passwords off, set `SAFARI_MCP_PASSWORD_SUBMIT=allow` |
+| password submit (`keychain_fill_login submit`) | Safari comes forward with its Save Password sheet | fill without submitting, then `safari_window show`. With Safari's AutoFill of user names and passwords off, set `SAFARI_MCP_PASSWORD_SUBMIT=allow` |
 | switching the tab of the Safari window you are in (Safari frontmost) | your typing would go to another page | `safari_js` / `safari_read` / `safari_click` work without selecting it |
 | creating the agent window while Safari is frontmost | a new window becomes Safari's key window | retry from another app |
 
@@ -36,18 +36,15 @@ It is **closed when the work is over**: `safari_window action:close` (agents are
 
 Nothing moves by itself. The window also comes back, and the screen is removed, after 5 minutes without use (`SAFARI_MCP_SCREEN_IDLE_MINUTES`), on `safari_window` `show` / `close`, and when the server exits or is killed (a small detached process does the cleaning up). While the screen exists macOS treats it as a second screen off the bottom-right corner of yours; it may flicker once when it appears or goes. On a Mac with no monitor attached, macOS drops its own placeholder screen as soon as another appears, so a second virtual screen of the same size takes its place as the main one first. It is made by `vscreen.m`, compiled on first use (needs the Command Line Tools) on a **private macOS API** (`CGVirtualDisplay`), so a macOS update can break it.
 
-## Saved logins and secrets (Keychain)
-Goal: sign in, or hand a token to a site, a file or a command, without the secret ever entering the conversation.
+## Saved logins (Keychain)
+Goal: sign in without the password ever entering the conversation.
 
 | Tool | Args | Result |
 |---|---|---|
 | `keychain_list_logins` | `site?` (host or URL) | `host \| account \| server` per saved login. Never passwords, no macOS prompt. |
 | `keychain_fill_login` | `site?`, `account?`, `submit?` (false), `frame?`, `tab?`, `approvalSeconds?` (60) | `{ok, host, account, step: username\|password\|both, filled[], submitted}`. Two-step logins: fills the step the page shows, call again for the next. Several accounts: `{status:"choose_account", accounts[]}`. |
-| `keychain_save_login` | `server`, `account`, `belongs_to`, `after` | The USER types the password (dialog on the Mac or paired iPhone); the master-agent hub stores it in the login keychain. |
-| `secret_request` | `label`, `belongs_to`, `after`, `kind?` (password\|token\|otp\|text), `target`, `timeoutSeconds?` | Asks the user (Mac dialog and iPhone at once); the hub puts the answer at `target` and does the declared step. Result `{ok, status, …}` (done\|cancelled\|timed_out\|refused\|busy\|failed), never the value or its length. |
-| `run_with_secret` | `label`, `belongs_to`, `after`, `env_name`, `command`, `cwd?`, `timeoutSeconds?`, `waitSeconds?` | The user sees the whole command; if they send the secret, the hub runs it once with `$env_name`. Output is thrown away: `{ok, status, exit_code, timed_out}`. |
 
-`secret_request` targets (`target.type`): `page` (`selector` or `text`, `tab?`, `submit?` / `click?` / `click_selector?`: https only, the form must post to the same site), `keychain` (`server`, `account`), `file` (`path`, `overwrite?`: mode 600, refused inside a git repo unless gitignored and untracked, never through a symlink). For a command there is `run_with_secret`.
+**Other secrets** (a password that is not saved, a token, a one-time code): this server has no tool that asks the user. Use [master-agent](https://github.com/trmquang93/master-agent-app)'s `secret_request` (a page field, also in a frame or split code boxes; a keychain item; a file) or `run_with_secret` (a command). For a tab of the agent window, `window` is the id on the `agent window:` line of `safari_tabs` and `tab` is the n of `agent:<n>`.
 
 ### Frames, shadow DOM, split code boxes
 Page script cannot enter another origin's iframe or a closed shadow root, so these are read and filled through Safari's accessibility tree (`vscreen ax`; needs Accessibility permission for the app that runs the server). The address of the document that holds a field is WebKit's own, so a page cannot fake it. WebKit leaves the frame itself out of that tree for an `<iframe role=…>` (e.g. `role=none` on account.apple.com): the server takes the role off the page's own frames while it reads or fills, and puts it back. Each field is also matched against the document WebKit says it belongs to; if the two disagree (such a frame inside another origin's frame) the address is shown as `(unknown document)` and nothing is filled or clicked there. Nothing is specific to any site.
@@ -55,20 +52,12 @@ Page script cannot enter another origin's iframe or a closed shadow root, so the
 | What | How |
 |---|---|
 | saved login | `keychain_fill_login`: used when the page's own document has no login field (or `frame:true`); one call per step of a two-step sign-in |
-| typed secret | `secret_request` target `frame: "<site>"` (or `"any"`) + `text`; `click` names a button next to the field |
-| one-time code in N boxes | `secret_request` target `boxes: N` (+ `text` of the first box when there are other fields) |
 | read / click | `safari_elements frames:true`, `safari_read frames:true`, `safari_click frame:"<site>" text:"…"` |
 
 - A **password** field is put in as an editing command (the page gets `beforeinput` and `input`; no key is pressed), so it fills whatever app is in front, Safari included. While you are typing in that very window a fill waits for a pause (up to 10 s), else nothing is filled. On a WebKit that does not take the command it falls back to one Backspace to the agent window, which needs Safari not to be the frontmost app.
 - The holding document and the page must be **https** (localhost in tests); `about:` / `data:` documents are refused.
-- **Third-party frame** (another site than the page or than the expected one): not refused, but the owner approves its origin first. `secret_request`: the dialog on the Mac/iPhone shows the origin. `keychain_fill_login`: the owner is asked to type `ok` there; anything else fills nothing.
-- The hub types into pages with page script, which cannot enter a frame, so it is asked to run `frame-put.mjs`: the owner sees a short command whose comment lines name the frame's and the page's origin, and the value comes back to this server over a private socket. The server then holds it in memory until it has filled the field.
-
-**Where the user types:** the [master-agent](https://github.com/trmquang93/master-agent-app) hub shows a hidden-input dialog on the Mac and, at the same time, a sheet on the paired iPhone; the first answer wins and closes the other. No answer is `timed_out`; without a running hub these tools cannot ask.
-
-**The prompt says what it is for**, in your words and marked as yours: `label` (which secret), `belongs_to` (what account, key or project) and `after` (what happens once they send it), each 10 to 120 characters and required.
-
-**The next step is declared with the request** (`submit` = the field's own form button; `click` / `click_selector` = a named button) and shown before anything is typed. The hub checks the page and the button again, does it, and reports `{filled, action, page: {moved, errors_shown, asks_for}}`: no text or address of the page, which could spell the value; look at the tab for more.
+- **Third-party frame** (another site than the page or than the expected one): not refused, but the owner approves its origin first: `keychain_fill_login` asks them to type `ok` in the master-agent dialog; anything else fills nothing.
+- The approval: the master-agent hub shows a dialog on the Mac and the paired iPhone, running `frame-put.mjs`; the owner sees a short command whose comment lines name the frame's and the page's origin, and the answer comes back to this server over a private socket. Without a running hub a third-party frame cannot be approved.
 
 ### Which saved logins are reachable (checked on macOS 27.2)
 | Route | Works? | Why |
@@ -79,19 +68,18 @@ Page script cannot enter another origin's iframe or a closed shadow root, so the
 | `ASAuthorizationPasswordProvider` / shared web credentials | **No** | Needs a signed app with the Associated Domains entitlement *and* each site's `apple-app-site-association` naming that app. HUAWEI, Google and Apple do not (per Apple's docs; not testable without such an app). |
 | Passwords-app CSV export, driving the Passwords app, reading keychain files, loosening ACLs | Not used | Excluded on purpose. |
 
-So the accounts that exist only in iCloud Keychain must be added to the login keychain once: `keychain_save_login` (user types the password). Use the registrable domain as `server` (`huawei.com` covers id1.cloud.huawei.com and developer.huawei.com; `google.com` covers accounts.google.com; `apple.com` covers idmsa.apple.com).
+So the accounts that exist only in iCloud Keychain must be added to the login keychain once: master-agent's `secret_request` (target `keychain`; the user types the password). Use the registrable domain as `server` (`huawei.com` covers id1.cloud.huawei.com and developer.huawei.com; `google.com` covers accounts.google.com; `apple.com` covers idmsa.apple.com).
 
 ### What the user does once
-1. For each account that lives only in iCloud Keychain (HUAWEI ID, AppGallery, Petal Ads, App Store Connect, Google Play): the model calls `keychain_save_login`; the user types the password (on the Mac or the iPhone).
-2. First read of each item: macOS shows a Keychain dialog ("security wants to use your confidential information"). Only the user can answer it: **Always Allow** (asks for the login password) or Allow. Until then `keychain_fill_login` returns `{status:"waiting_for_keychain_approval"}` after `approvalSeconds` instead of hanging, nothing is filled, and the pending read is left running (never killed: cutting it off takes down securityd and locks the Keychain) and is not started a second time while the dialog is open; call it again once approved. Items saved by `keychain_save_login` have an empty trusted-app list so this prompt always happens; "Always Allow" adds `/usr/bin/security`, after which any program of yours can read that item without a prompt (your choice).
+1. For each account that lives only in iCloud Keychain (HUAWEI ID, AppGallery, Petal Ads, App Store Connect, Google Play): the model calls master-agent's `secret_request` (target `keychain`); the user types the password (on the Mac or the iPhone).
+2. First read of each item: macOS shows a Keychain dialog ("security wants to use your confidential information"). Only the user can answer it: **Always Allow** (asks for the login password) or Allow. Until then `keychain_fill_login` returns `{status:"waiting_for_keychain_approval"}` after `approvalSeconds` instead of hanging, nothing is filled, and the pending read is left running (never killed: cutting it off takes down securityd and locks the Keychain) and is not started a second time while the dialog is open; call it again once approved. Items saved that way have an empty trusted-app list so this prompt always happens; "Always Allow" adds `/usr/bin/security`, after which any program of yours can read that item without a prompt (your choice).
 
 ### Security model
 - The password exists only inside the server process: keychain -> memory -> the AppleScript text sent to `osascript` on **stdin** -> a JS string literal in the page. Never in argv (`ps`), a file, a log, an error, or a tool result. Page scripts and AppleScript are ASCII-escaped end to end. `security` is fed through `security -i` (stdin) when saving and read from its `-g` stderr line when reading.
-- Every secret tool runs behind one wrapper that redacts every spelling (raw, JSON/JS/AppleScript-escaped, URL-encoded, base64, hex) from results and errors, including failure paths. Results never contain a prefix, suffix or hash (unlike `safari_extract_to_file`, which shows the last 2 characters).
+- Every keychain tool runs behind one wrapper that redacts every spelling (raw, JSON/JS/AppleScript-escaped, URL-encoded, base64, hex) from results and errors, including failure paths. Results never contain a prefix, suffix or hash (unlike `safari_extract_to_file`, which shows the last 2 characters).
 - Anti-phishing: fill only on **https** (http://localhost only with `SAFARI_MCP_TEST_MODE=1`); the item's server must be the same **registrable domain (eTLD+1, public suffix list incl. private suffixes like github.io)** as the page's real host; IPs and bare suffixes must match exactly; the form must post to the same site over https; sign-up / change-password forms (two password fields, `autocomplete=new-password`) are refused. The host and form are checked again inside the page at fill time, so a navigation in between fills nothing. Refusals name hosts, never accounts or secrets. There is no "fill anywhere" mode.
-- The dialog and the phone show the destination built by the hub (host + field, keychain item, file path, or the whole command) and which pane asks; the model's label is shown apart, capped. Destinations are checked **before** anybody is asked. A value typed on the phone is sealed to a one-time key of that request.
 - Safari's own prompt: after a submitted login Safari may show its "Save Password?" sheet and bring its window forward (seen on a throwaway localhost page; it is Safari's behaviour for any password form submit, also with `safari_click`). A submit never presses it, only you can ("Not Now", or turn it off in Safari > Settings > AutoFill). The tool result carries a note when this can happen, and the focus guard puts the window back if it comes forward.
-- Honest limits: once a secret is in the page, any tool that can read the page can read it (`safari_js` can read a password input's value). `run_with_secret` redaction is a safety net, not a sandbox: the model chooses the command, and a command that transforms the value (`rev`, split) can get it back out; the variable is also visible to `ps eww` of your own user while the command runs. The command only inherits PATH, HOME, USER, LANG, TMPDIR and the secret. A sign-in form's posting address cannot be read through a frame: the frame's own site is what is trusted. Only the login keychain is read.
+- Honest limits: once a secret is in the page, any tool that can read the page can read it (`safari_js` can read a password input's value). A sign-in form's posting address cannot be read through a frame: the frame's own site is what is trusted. Only the login keychain is read.
 - Environment (set by you, not the model): `SAFARI_MCP_KEYCHAIN` = a keychain file to use instead of your default keychains; `SAFARI_MCP_AGENT_FILE` = where the agent window id is kept; `SAFARI_MCP_TEST_MODE=1` is for `npm run smoke:keychain` only (it allows http://localhost): never set it in a real client config.
 
 ## Editing without the keyboard (what changed)
@@ -168,7 +156,7 @@ macOS only (uses `osascript`). Node 18+.
 
 **Secrets**
 - Use `safari_extract_to_file` for values shown on a page, so they never enter the conversation. Keep any file you write out of git.
-- Need a token or password from the user? `secret_request`, never the chat. Need to sign in? `keychain_fill_login`.
+- Need to sign in? `keychain_fill_login`. Need any other secret from the user? master-agent's `secret_request` / `run_with_secret`, never the chat.
 
 ## License
 

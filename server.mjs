@@ -13,7 +13,7 @@ import { z } from "zod";
 import { parseTab, pageLoaded, wrapJs, wrapJsAsync, pollJs, needsAsync, KEY_CODES, parseResult, truncate, hint, chunkString, uploadPathProblem, mimeFor, isBrowserShortcut, isGoogleEditorUrl, GOAL_SNAPSHOT_JS, GOAL_MET_MIN, GOAL_PICK_MIN, goalRequest, readGoalAnswer, riskyControl, pageNote, DIALOG_LOCKED } from "./lib.mjs";
 import { hostOf, siteKey, loginHostDecision, pageDestinationDecision, actionDecision, redact, toAsciiJs, appleScriptString, LOGIN_PROBE_JS, loginFillJs } from "./lib.mjs";
 import { focusRefusal, backgroundPresses, USER_STEP_JS, USER_STEP_NOTE } from "./lib.mjs";
-import { SHOW_FRAMES_JS, HIDE_FRAMES_JS, UNKNOWN_DOCUMENT, rowsOfPage, inFrame, frameLoginPlan, pickFrameField, pickFrameBoxes, pickFrameButton, pickFrameControl, frameElements, frameText, approvalCommand, approvedAnswer, REACTED_JS, NO_REACTION_NOTE } from "./lib.mjs";
+import { SHOW_FRAMES_JS, HIDE_FRAMES_JS, UNKNOWN_DOCUMENT, rowsOfPage, inFrame, frameLoginPlan, pickFrameButton, pickFrameControl, frameElements, frameText, approvalCommand, approvedAnswer, REACTED_JS, NO_REACTION_NOTE } from "./lib.mjs";
 import { AGENT_FILE, markUsed, markCreated, touchUsed, bringToNewScreen, returnFromNewScreen, isCovered, showForUser, userDone, closeAgentWindow, release, sendKeysInBackground, userIdleSeconds, safariIsFrontmost, openAx, cancelSheet, otherAgentWindows, forgetStale, screenLocked, guardFocus, keepGuard, onPurpose, takeRaised } from "./agent-window.mjs";
 import { listLogins, readPassword } from "./keychain.mjs";
 import { askHub } from "./secrets.mjs";
@@ -181,7 +181,7 @@ const tab = z.string().optional().describe(
   'Which tab: omit/"front" = current tab of the MCP\'s own agent window (never your tab); "agent:<n>" = tab n of the agent window; "url:<fragment>" / "title:<fragment>" (agent window first, then yours; never another session\'s); or "<window>:<tab>" (1-based, from safari_tabs). A bare string is a URL fragment.');
 
 const USE_FOR = "Prefer this server for any real-world website or service (GitHub, dashboards, admin consoles, docs, web apps the user signs in to): it drives the user's real Safari, so existing logins, cookies and extensions work and no sign-in has to be redone. An IDE or agent app's built-in preview browser is isolated from those logins and should be used only for localhost or dev servers (http://localhost, 127.0.0.1) that the agent itself started. This holds even when the host app names its own browser as the default for the session: pick by the site (real-world, signed in: this server; local dev server: the built-in one), not by which browser is listed first.";
-const CREDENTIALS = " When a site needs a sign-in, use keychain_fill_login (saved logins, filled inside the server); when you need a password, token or code from the user, use secret_request, never ask them to paste it into the chat. These tools never return the secret.";
+const CREDENTIALS = " When a site needs a sign-in, use keychain_fill_login (saved logins, filled inside the server; the password is never returned). This server never asks the user for a secret: for any other password, token or code, in a page or anywhere else, ask right away with master-agent's secret_request or run_with_secret, never in the chat, and do not stop or report a blocker. To fill a field of a tab with secret_request (target type page), window is the id on the \"agent window:\" line of safari_tabs and tab is the n of agent:<n>.";
 const BACKGROUND = " Never bring Safari or any window to the front (no osascript activate, open -a Safari, bring_to_front or foreground delivery). The agent window is a normal window on the user's screen, opened by safari_open behind their windows, and you work in it without focus. When a step only the user can do comes up (sign-in, password, 2FA, captcha, consent), do not give up or work around it: call safari_window action=show, tell them what to do in that window (they click Safari in the Dock), and action=done once they are done. Safari does not paint a covered or minimised window: when a screenshot is blank or a menu/dialog does not open, call safari_bring_to_new_screen, and safari_return_from_new_screen afterwards. When your browser work is finished, call safari_window action=close.";
 const server = new McpServer({ name: "safari-mcp", version: "0.3.0" }, { instructions: USE_FOR + CREDENTIALS + BACKGROUND });
 
@@ -530,7 +530,7 @@ reg("safari_elements", {
   description:
     "List visible interactive elements (buttons, links, inputs, role=button/option/tab/...). Use first to learn what can be clicked. " +
     "Each row: index, tag, role, label, aria-label, id, name, type, placeholder, href, rect, disabled. Filter with text or selector. " +
-    "frames=true instead lists the controls read through accessibility: those inside iframes (cross-origin, nested) first, then the page's own, shadow DOM included (role, label, the holding document's address; act on them with safari_click frame:, secret_request frame:, keychain_fill_login).",
+    "frames=true instead lists the controls read through accessibility: those inside iframes (cross-origin, nested) first, then the page's own, shadow DOM included (role, label, the holding document's address; act on them with safari_click frame:, keychain_fill_login, master-agent's secret_request frame:).",
   inputSchema: {
     frames: z.boolean().default(false),
     text: z.string().optional(), selector: z.string().optional(), limit: z.number().default(60),
@@ -1033,8 +1033,8 @@ reg("safari_screenshot", {
   return { content: [{ type: "text", text: out }, { type: "image", data: b64, mimeType: "image/png" }] };
 }));
 
-// ---------- saved logins and secret requests ----------
-// The secret is read or typed inside this process and handed to its destination; it never goes into a tool result, log, error or argv.
+// ---------- saved logins ----------
+// The password is read inside this process and handed to the page; it never goes into a tool result, log, error or argv.
 // Test mode (SAFARI_MCP_TEST_MODE=1, set only by test/keychain-smoke.mjs): http://localhost is accepted and the fake security of the smoke test is used.
 const TEST_MODE = process.env.SAFARI_MCP_TEST_MODE === "1";
 const KEYCHAIN = process.env.SAFARI_MCP_KEYCHAIN || ""; // empty = the user's default keychains; set by tests to a throwaway keychain file
@@ -1070,14 +1070,14 @@ const APPROVAL_HELP = "macOS is asking the user to let this tool read the saved 
 server.registerTool("keychain_list_logins", {
   description:
     "List saved web logins in the macOS login keychain: host, account (username) and server only, never passwords, and no Keychain prompt. Optional site (host or URL) keeps logins of that site (same registrable domain). " +
-    "Logins saved in iCloud Keychain / the Passwords app are NOT visible here (macOS gives them to no command-line tool); add the ones you need with keychain_save_login.",
+    "Logins saved in iCloud Keychain / the Passwords app are NOT visible here (macOS gives them to no command-line tool); add the ones you need with master-agent's secret_request (target type keychain).",
   inputSchema: { site: z.string().optional().describe("Host or URL; matches the same site (eTLD+1), e.g. huawei.com matches id1.cloud.huawei.com.") },
 }, secretTool(async ({ site }) => {
   const want = site ? hostOf(site) : "";
   if (site && !want) throw new Error("site is not a host or URL");
   const rows = (await listLogins({ keychain: KEYCHAIN })).filter((i) => !want || siteKey(i.host) === siteKey(want));
   const body = rows.map((i) => i.host + " | " + i.account + (i.server !== i.host ? " | " + i.server : "")).join("\n");
-  return text(rows.length + " login(s)" + (want ? " for " + want : "") + (rows.length ? "\n" + body : ". iCloud Keychain / Passwords-app logins are not readable from here; keychain_save_login adds one to the login keychain."));
+  return text(rows.length + " login(s)" + (want ? " for " + want : "") + (rows.length ? "\n" + body : ". iCloud Keychain / Passwords-app logins are not readable from here; master-agent's secret_request (target type keychain) adds one to the login keychain."));
 }));
 
 server.registerTool("keychain_fill_login", {
@@ -1126,7 +1126,7 @@ server.registerTool("keychain_fill_login", {
   let here = all.filter((i) => loginHostDecision({ pageUrl: url, server: i.server, allowLocalhost: TEST_MODE }).ok);
   // a third-party sign-in frame: the login may be saved for the site the user is signing in to (the owner approves the frame's origin below)
   if (!here.length && at.thirdParty) here = all.filter((i) => siteKey(i.host) === siteKey(hostOf(site) || page.pageHost));
-  if (!here.length) throw new Error("refused: no saved login in the login keychain for " + host + (all.length ? " (" + all.length + " saved login(s) exist for other sites: " + [...new Set(all.map((i) => i.host))].slice(0, 5).join(", ") + "; they are never offered to this page)" : "") + ". Logins in iCloud Keychain / the Passwords app are not readable here; keychain_save_login adds one. " + USER_STEP_NOTE);
+  if (!here.length) throw new Error("refused: no saved login in the login keychain for " + host + (all.length ? " (" + all.length + " saved login(s) exist for other sites: " + [...new Set(all.map((i) => i.host))].slice(0, 5).join(", ") + "; they are never offered to this page)" : "") + ". Logins in iCloud Keychain / the Passwords app are not readable here; master-agent's secret_request (target type keychain) adds one. " + USER_STEP_NOTE);
   const accounts = [...new Set(here.map((i) => i.account))];
   if (account && !accounts.includes(account)) throw new Error("no saved login for that account on " + host + "; saved accounts: " + accounts.join(", "));
   if (!account && accounts.length > 1) return json({ ok: false, status: "choose_account", host, accounts, message: "several saved accounts; call again with account" });
@@ -1179,19 +1179,7 @@ server.registerTool("keychain_fill_login", {
     ...(at.step === "username" ? { next: "username step filled; when the password page has loaded, call keychain_fill_login again" } : {}) });
 }));
 
-const TARGET = z.object({
-  type: z.enum(["page", "keychain", "file"]).describe("Where the secret goes: page (a field in a tab) | keychain (login keychain item) | file (mode 600). For a command use run_with_secret."),
-  selector: z.string().optional().describe("page: CSS selector of the field."), text: z.string().optional().describe("page: the field's label/placeholder text."),
-  nth: z.number().int().min(1).default(1), tab: z.string().optional().describe("page: tab spec (default: the agent window's current tab)."),
-  submit: z.boolean().optional().describe("page: after filling, press the field's own form button. Declared up front: the user sees it before typing."),
-  frame: z.string().optional().describe("page: the field is inside an iframe or shadow root, where page script cannot reach: the site of the document that holds it (host or URL; \"any\" if unknown). Name the field with text (its label); click names a button next to it. selector and submit do not work there."),
-  boxes: z.number().int().min(2).max(12).optional().describe("page: a one-time code split over this many one-character boxes. text names the first box (omit it when they are the only fields of their document)."),
-  click: z.string().optional().describe("page: after filling, press the button with this text (e.g. \"Sign in\"). Not with submit."), click_selector: z.string().optional().describe("page: the same, the button named by a CSS selector."),
-  server: z.string().optional().describe("keychain: host of the site, e.g. id1.cloud.huawei.com."), account: z.string().optional().describe("keychain: username."),
-  path: z.string().optional().describe("file: destination path (~ ok). Inside a git repo it must be gitignored."), overwrite: z.boolean().optional().describe("file: replace an existing file."),
-});
-
-/** Window id and tab number of a tab spec: what the hub needs to find the tab itself. */
+/** Window id and tab number of a tab spec. */
 async function tabAddress(tab) {
   const script = FIND_TAB + `
 on run argv
@@ -1211,9 +1199,9 @@ async function ownTarget(t) {
 
 const FRAME_PUT = fileURLToPath(new URL("./frame-put.mjs", import.meta.url));
 /**
- * Asks the owner through the hub and gets what they typed back here. The hub types into pages with page script, which cannot enter a
- * frame, so it is asked to run a command instead: the comment lines of that command are what the owner sees and approves, and
- * frame-put.mjs hands the value over a private socket. Nothing is used unless the hub itself says it ran the command.
+ * Asks the owner through the hub to approve a sign-in frame and gets what they typed back here: the hub is asked to run a command, whose
+ * comment lines are what the owner sees, and frame-put.mjs hands the answer over a private socket. Nothing is used unless the hub itself
+ * says it ran the command.
  */
 async function askHere({ decision, what, note, belongs_to, after, kind, timeoutSeconds }) {
   let value = null;
@@ -1240,125 +1228,6 @@ async function askHere({ decision, what, note, belongs_to, after, kind, timeoutS
     rmSync(dir, { recursive: true, force: true });
   }
 }
-
-/** secret_request into a frame or shadow root (or split boxes): the document's real address is shown, then checked again before typing. */
-async function frameSecret({ note, belongs_to, after, kind, target: T, timeoutSeconds }, S) {
-  if ((!T.text && !T.boxes) || T.selector || T.submit || T.click_selector) throw new Error("a field in a frame or shadow root is named by text (its label) only; to sign in after filling, name the button with click (no selector, submit or click_selector)");
-  if (kind === "password" && T.boxes) throw new Error("boxes is for one-time codes (kind otp or text)");
-  if (kind === "password" && T.click) await assertMaySubmitPassword();
-  await ownTarget(T.tab);
-  const want = { expected: T.frame, text: T.text, nth: T.nth, boxes: T.boxes, secure: kind === "password", allowLocalhost: TEST_MODE };
-  const pickIn = (rows) => (T.boxes ? pickFrameBoxes(rows, want) : pickFrameField(rows, want));
-  const seen = await withFrames(T.tab, ({ rows, href }) => ({ ...pickIn(rows), href }));
-  if (!seen.ok) throw new Error("refused: " + seen.reason);
-
-  const answer = await askHere({ decision: seen, what: T.boxes ? "Types a " + T.boxes + "-box code into" : "Types it into", kind, timeoutSeconds, note, belongs_to, after });
-  if (answer.r) return json(answer.r);
-  const value = answer.value;
-  S.push(value);
-  if (T.boxes && [...value].length !== T.boxes) return json({ ok: false, status: "refused", error: "nothing was filled: the code typed does not have " + T.boxes + " characters" });
-  await ownTarget(T.tab);
-  return json(await withFrames(T.tab, async ({ rows, request, href }) => {
-    const pick = pickIn(rows);
-    if (!pick.ok) return { ok: false, status: "refused", error: "nothing was filled: " + pick.reason };
-    if (href !== seen.href || pick.origin !== seen.origin) return { ok: false, status: "refused", error: "nothing was filled: the page or frame changed while the user was typing" };
-    const fields = T.boxes ? pick.rows : [pick.row], values = T.boxes ? [...value] : [value];
-    for (const [i, row] of fields.entries()) {
-      const r = await request({ op: "fill", i: row.i, frames: row.frames, value: values[i] });
-      // a code page often moves on by itself at the last box, before it can be read back
-      if (!r.ok) return { ok: false, status: "failed", error: (T.boxes ? "box " + (i + 1) + " of " + T.boxes + ": " : "") + r.error };
-    }
-    const out = { ok: true, status: "done", host: pick.host, page: pick.pageHost, filled: true };
-    if (!T.click) return out;
-    const button = pickFrameButton(rows, pick.row.frames, T.click);
-    const pressed = button && (await request({ op: "press", i: button.i, frames: button.frames }));
-    return pressed?.ok ? { ...out, action: "pressed " + J(button.label) } : { ...out, error: "filled, but no single button next to the field matches " + J(T.click) + " (or it could not be pressed)" };
-  }));
-}
-
-/** The hub asks the iPhone and delivers the answer; this server only names the destination and passes on what happened. */
-async function secretRequest({ note, belongs_to, after, kind, target: T, timeoutSeconds }, S) {
-  if (T.type === "page" && (T.frame || T.boxes)) return frameSecret({ note, belongs_to, after, kind, target: T, timeoutSeconds }, S);
-  let target;
-  if (T.type === "page") {
-    if (!T.selector && !T.text) throw new Error("a page target needs selector or text (the field to fill)");
-    if (kind === "password" && (T.submit || T.click || T.click_selector)) await assertMaySubmitPassword();
-    target = { type: "page", ...(await ownTarget(T.tab)), selector: T.selector, text: T.text, nth: T.nth, submit: !!T.submit, click: T.click, click_selector: T.click_selector };
-  } else if (T.type === "keychain") {
-    const h = hostOf(T.server);
-    if (!h || /[\/\s]/.test(String(T.server))) throw new Error("keychain target needs server as a bare host like id1.cloud.huawei.com");
-    if (!T.account) throw new Error("keychain target needs account (the username)");
-    target = { type: "keychain", server: h, account: T.account };
-  } else {
-    if (!T.path) throw new Error("a file target needs path");
-    target = { type: "file", path: resolve(T.path.replace(/^~(?=$|\/)/, homedir())), overwrite: !!T.overwrite };
-  }
-  const r = await askHub({ target, kind, note, belongs_to, after, timeoutSeconds });
-  return json(r.page?.asks_for ? { ...r, next: USER_STEP_NOTE } : r);
-}
-
-const WAIT_NOTE = "A dialog on the Mac and the paired iPhone (Master Agent app) ask at the same time; the first answer wins. No answer gives status timed_out. ";
-
-// What the user reads at the top of the prompt, to know WHICH secret to type and why. Shown as this server's words, in quotes.
-const EXPLAIN_NOTE = "The user reads your explanation to decide WHICH secret to type, often on a phone, away from the screen and knowing nothing of your task: name the exact secret, what it belongs to and what happens after, with real names, versions and accounts, in the language the user speaks. ";
-const said = (what) => z.string().trim().min(10).max(120).describe(what);
-const BELONGS_TO = said("The account, key, device or project it belongs to, named exactly, e.g. \"Signing key of the master-agent Mac releases (~/.minisign/ma.key)\" or \"GitHub account octocat, repository octocat/site\". Not \"the project\".");
-const AFTER = said("Why it is needed: what happens once they send it, e.g. \"Signs release v0.14.0 and uploads it to GitHub\". Not \"continues the task\".");
-const which = said("WHICH secret, by the name the user knows it by, e.g. \"Password of the minisign release key\" or \"GitHub personal access token (repo scope)\". Not just \"password\" or a variable name.");
-
-server.registerTool("secret_request", {
-  description:
-    "Ask the USER to type a secret (password, token, one-time code, any value) and have it put somewhere without it being returned to you: the result says only what happened, never the value or anything made from it (a page field it was filled into can be read by page script: do not read it back). " + WAIT_NOTE +
-    "Both show your label, belongs_to and after first, marked as your words, then the destination and the next step (built by the Mac, not by you) and which pane asks. " + EXPLAIN_NOTE + "Targets: " +
-    "page = fill a field of a tab (selector or text; https and same-site form only; a field inside an iframe or shadow root needs frame:<site or \"any\">, and split one-time-code boxes need boxes:<n>; the dialog then shows the holding document's real origin and a small command that carries the value back to this server, which checks the address again before filling). Say what happens next with submit or click: it is done for you right after filling, and the result says what became of the page " +
-    "({filled, action, page: {moved, errors_shown, asks_for: one_time_code | password | null}}), never its text: read the tab for more; " +
-    "keychain = store in the login keychain (server host + account) for keychain_fill_login; " +
-    "file = write to path with mode 600 (refused inside a git repo unless gitignored). To give a secret to a command use run_with_secret. " +
-    "Status: done | cancelled | timed_out | refused | busy (one request at a time) | failed. Use this instead of asking the user to paste a secret into the chat.",
-  inputSchema: {
-    label: which,
-    belongs_to: BELONGS_TO,
-    after: AFTER,
-    kind: z.enum(["password", "token", "otp", "text"]).default("password"),
-    target: TARGET,
-    timeoutSeconds: z.number().int().min(10).max(600).default(120).describe("How long to wait for the user."),
-  },
-}, secretTool(({ label, belongs_to, after, kind, target, timeoutSeconds }, S) => secretRequest({ note: label, belongs_to, after, kind, target, timeoutSeconds }, S)));
-
-server.registerTool("keychain_save_login", {
-  description:
-    "Add a web login to the macOS login keychain so keychain_fill_login can use it (e.g. for accounts that live only in iCloud Keychain / the Passwords app). " + WAIT_NOTE +
-    "The item is created so that the first read asks the user once on the Mac (Allow / Always Allow). " + EXPLAIN_NOTE,
-  inputSchema: {
-    belongs_to: BELONGS_TO,
-    after: AFTER,
-    server: z.string().describe("Host of the site, e.g. id1.cloud.huawei.com (registrable domain also fine: huawei.com)."),
-    account: z.string().describe("Username / email."),
-    timeoutSeconds: z.number().int().min(10).max(600).default(120),
-  },
-}, secretTool((a) => secretRequest({ note: "Password for " + a.account, belongs_to: a.belongs_to, after: a.after, kind: "password", target: { type: "keychain", server: a.server, account: a.account }, timeoutSeconds: a.timeoutSeconds })));
-
-server.registerTool("run_with_secret", {
-  description:
-    "Ask the USER for a secret and run ONE shell command that gets it as an environment variable. " + WAIT_NOTE +
-    "The dialog and the phone show the whole command (at most 800 characters, 12 lines) and the folder; the user sends the secret only if they accept that exact command, and the hub on the Mac runs it, once, with only PATH, HOME, USER, LANG, TMPDIR and the variable. " +
-    "Its output is thrown away (it could hold the secret): you get the exit code. Write the command so that the exit code says what you need. " +
-    "The prompt shows your label, belongs_to and after first, marked as your words. " + EXPLAIN_NOTE,
-  inputSchema: {
-    label: which,
-    belongs_to: BELONGS_TO,
-    after: AFTER,
-    env_name: z.string().describe("Variable the command reads, e.g. GITHUB_TOKEN."),
-    command: z.string().min(1).max(800).describe("Shell command (/bin/sh -c)."),
-    cwd: z.string().optional().describe("Folder to run in (default: home)."),
-    kind: z.enum(["password", "token", "otp", "text"]).default("token"),
-    timeoutSeconds: z.number().int().min(1).max(600).default(60).describe("How long the command may run."),
-    waitSeconds: z.number().int().min(10).max(600).default(120).describe("How long to wait for the user."),
-  },
-}, secretTool(async ({ label, belongs_to, after, env_name, command, cwd, kind, timeoutSeconds, waitSeconds }) => {
-  const target = { type: "env", name: env_name, command, cwd: resolve((cwd || homedir()).replace(/^~(?=$|\/)/, homedir())), timeout: timeoutSeconds };
-  return json(await askHub({ target, kind, note: label, belongs_to, after, timeoutSeconds: waitSeconds }));
-}));
 
 // ---------- batch and goal ----------
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

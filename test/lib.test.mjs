@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import { parseTab, pageLoaded, pageNote, wrapJs, parseResult, truncate, hint, focusRefusal, USER_AWAY_SECONDS, backgroundPresses, USER_STEP_JS, USER_STEP_NOTE, frameDecision, frameLoginPlan, pickFrameField, pickFrameBoxes, pickFrameButton, pickFrameControl, screenIsLocked, DIALOG_LOCKED, rowsOfPage, frameElements, frameText, approvalCommand, approvedAnswer, UNKNOWN_DOCUMENT, raisedNote } from "../lib.mjs";
+import { parseTab, pageLoaded, pageNote, wrapJs, parseResult, truncate, hint, focusRefusal, USER_AWAY_SECONDS, backgroundPresses, USER_STEP_JS, USER_STEP_NOTE, frameDecision, frameLoginPlan, pickFrameButton, pickFrameControl, screenIsLocked, DIALOG_LOCKED, rowsOfPage, frameElements, frameText, approvalCommand, approvedAnswer, UNKNOWN_DOCUMENT, raisedNote } from "../lib.mjs";
 
 test("parseTab: front by default, so a missing tab never targets a random one", () => {
   assert.deepEqual(parseTab(undefined), { mode: "front", needle: "" });
@@ -360,24 +360,6 @@ test("frameLoginPlan: both steps, two-step, third party, sign-up refused, never 
   assert.equal(frameLoginPlan([row("Search", [PAGE]), pass([PAGE, OTHER])], {}).host, "id.vendor.net", "a password outweighs a lone text box");
 });
 
-test("pickFrameField: by label; a password only into a password field; the expected site first", () => {
-  const rows = [user([PAGE, SAME]), pass([PAGE, OTHER]), pass([PAGE, SAME])];
-  assert.equal(pickFrameField(rows, { text: "password", secure: true }).row, rows[2]);
-  assert.equal(pickFrameField(rows, { expected: "vendor.net", text: "password", secure: true }).row, rows[1]);
-  assert.equal(pickFrameField(rows, { expected: "any", text: "account" }).row, rows[0]);
-  assert.match(pickFrameField(rows, { text: "account", secure: true }).reason, /no password field/);
-  assert.match(pickFrameField([pass([PAGE, "http://a.net/"])], { text: "password" }).reason, /not https|cannot be verified/);
-});
-
-test("pickFrameBoxes: N boxes from the named one, or the one document that has exactly N", () => {
-  const boxes = [1, 2, 3, 4, 5, 6].map((i) => row("Digit " + i, [PAGE, OTHER]));
-  const rows = [row("Search", [PAGE]), ...boxes];
-  assert.deepEqual(pickFrameBoxes(rows, { boxes: 6, text: "Digit 1" }).rows, boxes);
-  assert.deepEqual(pickFrameBoxes(rows, { boxes: 6 }).rows, boxes);
-  assert.equal(pickFrameBoxes(rows, { boxes: 6, text: "Digit 2" }).ok, false);
-  assert.equal(pickFrameBoxes(rows, { boxes: 4 }).ok, false);
-});
-
 test("buttons and controls: one button or none; a click goes by the named site, in any frame", () => {
   const rows = [btn("Sign in", [PAGE, SAME]), btn("Sign in", [PAGE, OTHER]), btn("Đăng nhập", [PAGE])];
   assert.equal(pickFrameButton(rows, [PAGE, OTHER]), rows[1]);
@@ -426,7 +408,6 @@ test("a field whose document cannot be established is never filled, and never pa
   const rows = [{ i: 0, role: "AXTextField", subrole: "", label: "Email or Phone Number", frames }];
   for (const expected of [undefined, "apple.com", "account.apple.com", "any"]) {
     assert.match(frameDecision({ frames, expected }).reason, /cannot be established/);
-    assert.match(pickFrameField(rows, { expected, text: "Email" }).reason, /cannot be established/);
     assert.match(frameLoginPlan(rows, { expected }).reason, /cannot be established/);
   }
   assert.equal(pickFrameControl(rows, { expected: "apple.com", text: "Email" }).ok, false);

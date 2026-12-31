@@ -382,7 +382,7 @@ export function isGoogleEditorUrl(url) {
   return /^https:\/\/docs\.google\.com\/(document|spreadsheets|presentation)\//.test(String(url));
 }
 
-// ---------- saved logins (Keychain) and secret requests ----------
+// ---------- saved logins (Keychain) ----------
 // Secrets are handled in the server process only. Nothing here logs, and everything that can end up in a tool result goes through redact().
 
 const LOCAL_HOSTS = /^(localhost|127\.0\.0\.1|\[::1\]|::1)$|\.localhost$/;
@@ -645,33 +645,6 @@ function candidates(rows, { expected, allowLocalhost }, keep) {
 }
 const otherOrigins = (list) => [...new Set(list.map((c) => c.d.origin))];
 const AMBIGUOUS = (list) => "several frames of other sites match (" + otherOrigins(list).join(", ") + "); name one as the expected site";
-
-/** The field whose label contains text; secure: only a password field will do. */
-export function pickFrameField(rows, { expected, text, nth = 1, secure = false, allowLocalhost = false }) {
-  const c = candidates(rows, { expected, allowLocalhost }, (e) => labelHas(e, text) && (!secure || isSecureRow(e)));
-  if (!c.expectedSite && otherOrigins(c.list).length > 1) return { ok: false, reason: AMBIGUOUS(c.list) };
-  const hit = c.list[nth - 1];
-  if (hit) return { ok: true, row: hit.e, ...hit.d };
-  const fields = rows.filter(isFrameField);
-  return { ok: false, reason: c.why || "no " + (secure ? "password " : "") + "field labelled " + JSON.stringify(text) + "; " +
-    (fields.length ? "fields seen: " + fields.map((e) => JSON.stringify(e.label) + (isSecureRow(e) ? " (password)" : "")).slice(0, 8).join(", ") : framesSeen(rows)) };
-}
-
-/** Split one-time-code boxes: `boxes` fields in a row of one document, from the one labelled text; without text, a document with exactly that many fields. */
-export function pickFrameBoxes(rows, { expected, text, boxes, allowLocalhost = false }) {
-  const fields = rows.filter(isFrameField);
-  const sameDocument = (row) => fields.filter((e) => framesKey(e.frames) === framesKey(row.frames));
-  if (text) {
-    const first = pickFrameField(rows, { expected, text, allowLocalhost });
-    if (!first.ok) return first;
-    const all = sameDocument(first.row), run = all.slice(all.indexOf(first.row), all.indexOf(first.row) + boxes);
-    return run.length === boxes ? { ...first, rows: run } : { ok: false, reason: "only " + run.length + " field(s) from the one labelled " + JSON.stringify(text) + ", not " + boxes };
-  }
-  const c = candidates(rows, { expected, allowLocalhost }, (e) => sameDocument(e).length === boxes);
-  const documents = new Set(c.list.map((x) => framesKey(x.e.frames)));
-  if (documents.size !== 1) return { ok: false, reason: documents.size ? "several documents have " + boxes + " fields; name the first box with text" : c.why || "no document has exactly " + boxes + " fields; name the first box with text" };
-  return { ok: true, row: c.list[0].e, rows: c.list.map((x) => x.e), ...c.list[0].d };
-}
 
 const ACCOUNT_LABEL = /user|log.?in|sign.?in|e-?mail|account|phone|mobile|identifier|\bid\b|tài khoản|đăng nhập|điện thoại/i;
 /** The sign-in step shown where page script cannot reach: {ok, step: username|password|both, user, password, frames, frameUrl, host, thirdParty}. */

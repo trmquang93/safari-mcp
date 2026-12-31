@@ -1,6 +1,5 @@
-// Secrets the user types: this server never sees them. It asks the master-agent hub (hub.sock), which asks in a dialog on the Mac and
-// on the paired iPhone at once, puts the value where it goes itself and does the declared step. The answer says what happened and never
-// holds the value.
+// The one question this server puts to the user, approving a third-party sign-in frame, goes through the master-agent hub (hub.sock),
+// which asks in a dialog on the Mac and on the paired iPhone at once. Asking for secrets is master-agent's own job, not this server's.
 import net from "node:net";
 
 export const hubSocket = () => (process.env.MASTER_AGENT_DIR || "/tmp/master-agent-" + process.getuid()) + "/hub.sock";

@@ -116,7 +116,7 @@ const lens = (tab) => js(tab, "(function(){var u=document.getElementById('u'),p=
 
 try {
   const tools = (await client.listTools()).tools.map((t) => t.name);
-  for (const n of ["keychain_list_logins", "keychain_fill_login", "keychain_save_login", "secret_request", "run_with_secret"]) assert.ok(tools.includes(n), n + " not registered");
+  for (const n of ["keychain_list_logins", "keychain_fill_login"]) assert.ok(tools.includes(n), n + " not registered");
 
   // list: metadata only
   const listed = await ok("keychain_list_logins", {});
@@ -211,7 +211,7 @@ try {
   await ok("safari_wait", { selector: "#p", timeoutSeconds: 10, tab });
   assert.equal(j(await ok("keychain_fill_login", { tab, account: "smoke-user" })).ok, true, "after approval the same call works");
 
-  // secret_request and run_with_secret are answered on the phone: tested in master-agent (the hub) and test/secrets.test.mjs
+  // asking the user for a secret is master-agent's job: this server has no such tool (test/secret-tools.test.mjs)
 
   // 10. nothing secret anywhere the model, a log or ps could see
   const { samples, hits } = ps.stop();
